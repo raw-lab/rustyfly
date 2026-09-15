@@ -1,0 +1,85 @@
+//! # RustyFly core
+//!
+//! A 100% pure-Rust toolkit for **long-read metagenomic and metatranscriptomic
+//! assembly** and **strain-level phasing**. No C/C++ shell-outs, no `unsafe`.
+//!
+//! The pipeline mirrors the algorithmic structure of established long-read
+//! assemblers while implementing every stage natively in Rust:
+//!
+//! 1. [`seq`]        – streaming FASTA/FASTQ reader (plain or gzip), 2-bit DNA codec.
+//! 2. [`minimizer`]  – `(k, w)` canonical minimizers via invertible hashing + monotonic deque.
+//! 3. [`overlap`]    – minimizer index, colinear-chaining dynamic program, overlap classification.
+//! 4. [`align`]      – banded edit-distance / alignment for divergence refinement and consensus.
+//! 5. [`graph`]      – string/overlap graph, containment removal, transitive reduction, tip/bubble cleanup, unitigs, GFA.
+//! 6. [`consensus`]  – pileup partial-order-style majority consensus polishing.
+//! 7. [`repeat`]     – coverage-based multiplicity, repeat tagging, circularity detection.
+//! 8. [`meta`]       – metagenomic uneven-coverage and metatranscriptomic (RNA) handling.
+//! 9. [`phase`]      – SNP calling, read clustering and community detection for strain separation.
+//! 10. [`assembly`]  – top-level driver tying the stages together.
+//!
+//! Everything here is deterministic given a fixed thread count and input order.
+
+#![forbid(unsafe_code)]
+#![allow(clippy::needless_range_loop)]
+
+pub mod align;
+pub mod assembly;
+pub mod config;
+pub mod consensus;
+pub mod graph;
+pub mod meta;
+pub mod minimizer;
+pub mod overlap;
+pub mod phase;
+pub mod repeat;
+pub mod seq;
+pub mod stats;
+
+use std::fmt;
+
+/// Semantic version of the core library (kept in sync with the CLI).
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Unified error type for the whole crate.
+#[derive(Debug)]
+pub enum Error {
+    /// Wrapped I/O failure with contextual message.
+    Io(String),
+    /// Malformed FASTA/FASTQ record.
+    Parse(String),
+    /// Invalid parameter / configuration combination.
+    Config(String),
+    /// A stage produced no usable output (e.g. no overlaps survived filtering).
+    Empty(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Io(m) => write!(f, "I/O error: {m}"),
+            Error::Parse(m) => write!(f, "parse error: {m}"),
+            Error::Config(m) => write!(f, "configuration error: {m}"),
+            Error::Empty(m) => write!(f, "empty result: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Error::Io(e.to_string())
+    }
+}
+
+/// Convenience result alias.
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Configure the global rayon thread pool. Safe to call once at start-up;
+/// subsequent calls are ignored by rayon and the error is swallowed.
+pub fn set_threads(n: usize) {
+    let n = n.max(1);
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(n)
+        .build_global();
+}

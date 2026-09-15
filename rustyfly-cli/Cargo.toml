@@ -1,0 +1,17 @@
+[package]
+name = "rustyfly-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Command-line interface for RustyFly: pure-Rust long-read metagenomic/metatranscriptomic assembly and strain phasing."
+
+[[bin]]
+name = "rustyfly"
+path = "src/main.rs"
+
+[dependencies]
+rustyfly-core = { path = "../rustyfly-core" }
+flate2 = "=1.0.28"

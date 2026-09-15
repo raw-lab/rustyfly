@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["rustyfly-core", "rustyfly-cli"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.75"
+license = "CC-BY-NC-4.0"
+authors = ["Richard Allen White III <rwhit101@charlotte.edu>", "RAW Molecular Systems LLC"]
+repository = "https://github.com/raw-molecular-systems/rustyfly"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
