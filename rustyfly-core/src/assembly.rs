@@ -5,39 +5,59 @@
 
 use crate::config::Params;
 use crate::graph::{read_of, Assembly, StringGraph};
-use crate::overlap::{all_vs_all_with_breaks, Index};
-use crate::seq::Record;
+use crate::overlap::{compute_overlaps, detect_chimeras};
 use crate::stats::Stats;
+use crate::store::ReadStore;
 use crate::{consensus, meta, repeat, Error, Result};
 
 /// Progress callback: receives a short status line per stage.
 pub type Progress<'a> = dyn Fn(&str) + 'a;
 
 /// Run the full assembly pipeline over the given reads.
-pub fn assemble(reads: &[Record], p: &Params, log: &Progress) -> Result<(Assembly, Stats)> {
+pub fn assemble(reads: &ReadStore, p: &Params, log: &Progress) -> Result<(Assembly, Stats)> {
     if reads.is_empty() {
         return Err(Error::Empty("no input reads".into()));
     }
     log(&format!(
-        "loaded {} reads ({} bp total)",
+        "{} reads ({} bp) in {} MB; memory limit {} MB",
         reads.len(),
-        reads.iter().map(|r| r.seq.len()).sum::<usize>()
+        reads.total_bases(),
+        reads.heap_bytes() >> 20,
+        p.mem_limit() >> 20
     ));
-
-    log("indexing minimizers");
-    let index = Index::build(reads, p);
-    log(&format!(
-        "{} minimizer postings indexed (repeat cutoff {})",
-        index.n_postings(),
-        index.cutoff
-    ));
+    let lens = reads.lengths();
 
     log("computing all-vs-all overlaps");
-    let (overlaps, breaks) = all_vs_all_with_breaks(reads, &index, p);
-    log(&format!("{} overlaps passed filtering", overlaps.len()));
-    drop(index);
+    let (overlaps, breaks, mut rep) = match std::env::var("RUSTYFLY_OVERLAP_CACHE") {
+        Ok(path) if !path.is_empty() => {
+            let key = (reads.len() as u64, reads.total_bases());
+            match crate::overlap::load_cache(&path, key) {
+                Some(c) => {
+                    log(&format!("loaded overlaps from {path}"));
+                    c
+                }
+                None => {
+                    let c = compute_overlaps(reads, &lens, p, log);
+                    crate::overlap::save_cache(&path, key, &c);
+                    c
+                }
+            }
+        }
+        _ => compute_overlaps(reads, &lens, p, log),
+    };
+    log(&format!(
+        "{} overlaps passed filtering ({} reads >= {} bp; depth ~{}, minimizer cutoffs {}/{}, cap {}/read, divergence <= {:.3})",
+        overlaps.len(),
+        rep.eligible,
+        p.min_overlap,
+        rep.depth,
+        rep.cutoff,
+        rep.hard_cutoff,
+        rep.cap,
+        rep.max_divergence
+    ));
 
-    let chimeric = crate::overlap::detect_chimeras(reads, &overlaps, &breaks, p);
+    let chimeric = detect_chimeras(&lens, &overlaps, &breaks, p);
     drop(breaks);
     let n_chim = chimeric.iter().filter(|&&c| c).count();
     let overlaps: Vec<_> = if n_chim > 0 {
@@ -48,12 +68,25 @@ pub fn assemble(reads: &[Record], p: &Params, log: &Progress) -> Result<(Assembl
     } else {
         overlaps
     };
-    log(&format!("{n_chim} chimeric read(s) excluded from the layout"));
+    log(&format!(
+        "{n_chim} chimeric read(s) excluded from the layout"
+    ));
 
     log("building and simplifying the string graph");
-    let mut g = StringGraph::from_overlaps(reads, &overlaps);
-    g.debug_dir = std::env::var("RUSTYFLY_DEBUG").ok().filter(|d| !d.is_empty());
+    let mut g = StringGraph::from_overlaps(lens, &overlaps, &std::mem::take(&mut rep.contained));
     drop(overlaps);
+    // Chimeric reads stay out of the layout entirely.
+    for (r, &c) in chimeric.iter().enumerate() {
+        if c {
+            g.read_del[r] = true;
+        }
+    }
+    if let Some(dir) = std::env::var("RUSTYFLY_DEBUG")
+        .ok()
+        .filter(|d| !d.is_empty())
+    {
+        g.enable_debug(dir, reads);
+    }
     let n_contained = g.read_del.iter().filter(|&&d| d).count();
     log(&format!(
         "{} contained reads removed, {} arcs",
@@ -83,6 +116,23 @@ pub fn assemble(reads: &[Record], p: &Params, log: &Progress) -> Result<(Assembl
         }
     }
 
+    if p.rna {
+        let n = crate::purge::collapse_transcript_copies(&mut asm);
+        if n > 0 {
+            log(&format!(
+                "{n} redundant transcript copies collapsed: {} contig(s)",
+                asm.contigs.len()
+            ));
+        }
+    }
+
+    let n_tandem = asm.collapse_tandem_circles();
+    if n_tandem > 0 {
+        log(&format!(
+            "{n_tandem} circular contig(s) were repeated copies of one unit; collapsed"
+        ));
+    }
+
     if p.polish_iters > 0 {
         log(&format!(
             "polishing with all reads ({} round(s))",
@@ -91,7 +141,33 @@ pub fn assemble(reads: &[Record], p: &Params, log: &Progress) -> Result<(Assembl
     } else {
         log("placing reads for coverage");
     }
-    consensus::polish(&mut asm, reads, p);
+    consensus::polish(&mut asm, reads, p, log);
+
+    let n_alt = crate::purge::purge_duplicates(&mut asm, p);
+    if n_alt > 0 {
+        log(&format!(
+            "{n_alt} duplicated haplotype contig(s), {} bp, moved to haplotigs.fasta",
+            asm.alt.iter().map(|c| c.seq.len()).sum::<usize>()
+        ));
+    }
+    let n_ovl = crate::bridge::join_overlapping_ends(&mut asm, p);
+    if n_ovl > 0 {
+        log(&format!(
+            "{n_ovl} overlapping contig end(s) joined: {} contig(s), {} circular",
+            asm.contigs.len(),
+            asm.contigs.iter().filter(|c| c.circular).count()
+        ));
+    }
+    if !p.rna {
+        let (n_circ, n_copies) = crate::purge::finish_circular_molecules(&mut asm);
+        if n_circ + n_copies > 0 {
+            log(&format!(
+                "{n_circ} read-around circular molecule(s) cut to one turn, {n_copies} copy(ies) merged: {} contig(s), {} circular",
+                asm.contigs.len(),
+                asm.contigs.iter().filter(|c| c.circular).count()
+            ));
+        }
+    }
 
     log("estimating coverage and multiplicity");
     repeat::annotate(&mut asm, p);
@@ -113,7 +189,7 @@ pub fn assemble(reads: &[Record], p: &Params, log: &Progress) -> Result<(Assembl
 
 /// When `RUSTYFLY_DEBUG=<dir>` is set, write the simplified read graph and the
 /// unitig read paths for offline inspection.
-fn debug_dump(g: &StringGraph, asm: &Assembly, reads: &[Record]) {
+fn debug_dump(g: &StringGraph, asm: &Assembly, reads: &ReadStore) {
     let dir = match std::env::var("RUSTYFLY_DEBUG") {
         Ok(d) if !d.is_empty() => d,
         _ => return,
@@ -126,9 +202,9 @@ fn debug_dump(g: &StringGraph, asm: &Assembly, reads: &[Record]) {
         }
         arcs.push_str(&format!(
             "{}\t{}\t{}\t{}\t{}\t{}\n",
-            reads[read_of(a.v) as usize].id,
+            reads.name(read_of(a.v) as usize),
             if a.v & 1 == 0 { '+' } else { '-' },
-            reads[read_of(a.w) as usize].id,
+            reads.name(read_of(a.w) as usize),
             if a.w & 1 == 0 { '+' } else { '-' },
             a.len,
             a.ol
@@ -143,7 +219,7 @@ fn debug_dump(g: &StringGraph, asm: &Assembly, reads: &[Record]) {
             .map(|&v| {
                 format!(
                     "{}{}",
-                    reads[read_of(v) as usize].id,
+                    reads.name(read_of(v) as usize),
                     if v & 1 == 0 { '+' } else { '-' }
                 )
             })

@@ -6,9 +6,11 @@
 //! The pipeline mirrors the algorithmic structure of established long-read
 //! assemblers while implementing every stage natively in Rust:
 //!
-//! 1. [`seq`]        – streaming FASTA/FASTQ reader (plain or gzip), 2-bit DNA codec.
+//! 1. [`seq`]        – streaming FASTA/FASTQ/BAM readers (plain, gzip, BGZF), 2-bit DNA codec.
+//!    [`store`]      – packed 2-bit read store (0.25-0.5 byte/base) with pipelined loaders.
 //! 2. [`minimizer`]  – `(k, w)` canonical minimizers via invertible hashing + monotonic deque.
-//! 3. [`overlap`]    – minimizer index, colinear-chaining dynamic program, overlap classification.
+//!    [`index`]      – bucketed minimizer index (u64 offsets, no whole-array sorts).
+//! 3. [`overlap`]    – memory-bounded batched all-vs-all overlaps, colinear chaining, classification.
 //! 4. [`align`]      – banded edit-distance / alignment for divergence refinement and consensus.
 //! 5. [`graph`]      – string/overlap graph, containment removal, transitive reduction, tip/bubble cleanup, unitigs, GFA.
 //!    [`bridge`]     – read bridging between contig ends (gap closing, circularization).
@@ -29,13 +31,17 @@ pub mod bridge;
 pub mod config;
 pub mod consensus;
 pub mod graph;
+pub mod index;
 pub mod meta;
 pub mod minimizer;
 pub mod overlap;
 pub mod phase;
+pub mod purge;
 pub mod repeat;
 pub mod seq;
 pub mod stats;
+pub mod store;
+pub mod sys;
 
 use std::fmt;
 
@@ -77,11 +83,21 @@ impl From<std::io::Error> for Error {
 /// Convenience result alias.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Worker stack size. Rayon's default (2 MiB) is too small for deeply
+/// nested work-stealing on very large inputs; 64 MiB is address space, not
+/// resident memory. `RUST_MIN_STACK` can raise it further.
+pub const WORKER_STACK: usize = 64 << 20;
+
 /// Configure the global rayon thread pool. Safe to call once at start-up;
 /// subsequent calls are ignored by rayon and the error is swallowed.
 pub fn set_threads(n: usize) {
     let n = n.max(1);
+    let env = std::env::var("RUST_MIN_STACK")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
     let _ = rayon::ThreadPoolBuilder::new()
         .num_threads(n)
+        .stack_size(WORKER_STACK.max(env))
         .build_global();
 }

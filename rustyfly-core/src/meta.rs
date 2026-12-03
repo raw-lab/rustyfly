@@ -52,7 +52,7 @@ pub fn finalize(asm: &mut Assembly, p: &Params) {
     }
     if p.meta {
         // Keep anything at or above ~1× depth (or circular, which is real).
-        let floor = (p.min_coverage as f64).min(2.0).max(1.0);
+        let floor = (p.min_coverage as f64).clamp(1.0, 2.0);
         retain_contigs(asm, move |c| c.coverage + 1e-9 >= floor || c.circular);
     } else {
         let floor = p.min_coverage as f64;

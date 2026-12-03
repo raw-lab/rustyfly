@@ -19,7 +19,11 @@ fn baseline_depth(asm: &Assembly, min_len: usize) -> f64 {
         .map(|c| (c.coverage, c.seq.len()))
         .collect();
     if depths.is_empty() {
-        depths = asm.contigs.iter().map(|c| (c.coverage, c.seq.len())).collect();
+        depths = asm
+            .contigs
+            .iter()
+            .map(|c| (c.coverage, c.seq.len()))
+            .collect();
     }
     if depths.is_empty() {
         return 1.0;

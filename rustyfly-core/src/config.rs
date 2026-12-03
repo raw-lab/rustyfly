@@ -89,6 +89,23 @@ pub struct Params {
     pub genome_size: u64,
     /// Threads requested.
     pub threads: usize,
+    /// Approximate memory ceiling in bytes (0 = detect from the system).
+    pub max_mem: u64,
+    /// Read bases per overlap-index batch (0 = derived from `max_mem`).
+    pub batch_bases: u64,
+    /// Overlaps kept per query read, longest first (0 = from read depth).
+    pub max_overlaps_per_read: usize,
+    /// Contig bases polished together (0 = derived from `max_mem`).
+    pub polish_group_bases: u64,
+    /// Vote on run-length-encoded reads (homopolymer-aware consensus).
+    pub polish_rle: bool,
+    /// Calibrate `max_divergence` from the data (off when the user sets it):
+    /// overlaps are found up to `max_divergence_ceiling`, and the final
+    /// threshold follows the observed divergence of true overlaps, never
+    /// below the preset value.
+    pub auto_divergence: bool,
+    /// Upper bound for the calibrated divergence threshold.
+    pub max_divergence_ceiling: f32,
 }
 
 impl Params {
@@ -118,13 +135,21 @@ impl Params {
             keep_haplotypes: false,
             genome_size: 0,
             threads: 1,
+            max_mem: 0,
+            batch_bases: 0,
+            max_overlaps_per_read: 0,
+            polish_group_bases: 0,
+            polish_rle: true,
+            auto_divergence: true,
+            max_divergence_ceiling: 0.35,
         };
         match rt {
-            ReadType::NanoRaw => {
-                p.max_divergence = 0.15;
-            }
-            ReadType::PacbioRaw => {
-                p.max_divergence = 0.13;
+            // Raw reads: the threshold applies to the *pair*, whose divergence
+            // is roughly the sum of both reads' error rates (two 10%-error
+            // reads differ by ~20%).
+            ReadType::NanoRaw | ReadType::PacbioRaw => {
+                p.max_divergence = 0.30;
+                p.polish_iters = 4;
             }
             ReadType::NanoCorr | ReadType::NanoHq | ReadType::PacbioCorr => {
                 p.k = 17;
@@ -133,10 +158,15 @@ impl Params {
                 p.polish_w = 5;
                 p.max_overhang = 500;
                 p.diag_eps = 200;
-                p.max_divergence = if rt == ReadType::PacbioCorr { 0.04 } else { 0.06 };
+                p.max_divergence = if rt == ReadType::PacbioCorr {
+                    0.04
+                } else {
+                    0.06
+                };
+                p.max_divergence_ceiling = 0.15;
                 p.gap_fuzz = 200;
                 p.min_anchors = 8;
-                p.polish_iters = 2;
+                p.polish_iters = 4;
             }
             ReadType::PacbioHifi => {
                 p.k = 19;
@@ -148,6 +178,7 @@ impl Params {
                 p.max_jump = 5000;
                 p.min_overlap = 1000;
                 p.max_divergence = 0.03;
+                p.max_divergence_ceiling = 0.08;
                 p.gap_fuzz = 100;
                 p.min_anchors = 10;
                 // Two pileup rounds: the layout is a mosaic of single-read
@@ -157,6 +188,16 @@ impl Params {
             }
         }
         p
+    }
+
+    /// Memory ceiling in bytes: `max_mem` if set, else what the system (or
+    /// the enclosing cgroup / job limit) makes available.
+    pub fn mem_limit(&self) -> u64 {
+        if self.max_mem > 0 {
+            self.max_mem
+        } else {
+            crate::sys::available_memory()
+        }
     }
 
     /// Apply metagenomic adjustments: tolerate uneven coverage and keep

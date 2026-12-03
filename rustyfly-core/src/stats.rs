@@ -84,20 +84,24 @@ impl Stats {
 /// Render the tab-separated `assembly_info.txt` table.
 pub fn assembly_info(asm: &Assembly) -> String {
     let mut s = String::from("#seq_name\tlength\tcoverage\tcircular\trepeat\tmult\tgraph_path\n");
-    for c in &asm.contigs {
-        // Graph neighbours (contig ids this contig links to).
-        let mut nbrs: Vec<String> = Vec::new();
-        for l in &asm.links {
-            if l.from == contig_index(asm, &c.name) {
-                nbrs.push(asm.contigs[l.to].name.clone());
-            }
+    // Graph neighbours (contig ids each contig links to).
+    let mut nbrs: Vec<Vec<usize>> = vec![Vec::new(); asm.contigs.len()];
+    for l in &asm.links {
+        if l.from < nbrs.len() && l.to < asm.contigs.len() {
+            nbrs[l.from].push(l.to);
         }
-        nbrs.sort();
-        nbrs.dedup();
-        let path = if nbrs.is_empty() {
+    }
+    for (ci, c) in asm.contigs.iter().enumerate() {
+        let mut names: Vec<&str> = nbrs[ci]
+            .iter()
+            .map(|&j| asm.contigs[j].name.as_str())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        let path = if names.is_empty() {
             "*".to_string()
         } else {
-            nbrs.join(",")
+            names.join(",")
         };
         s.push_str(&format!(
             "{}\t{}\t{:.1}\t{}\t{}\t{}\t{}\n",
@@ -113,9 +117,24 @@ pub fn assembly_info(asm: &Assembly) -> String {
     s
 }
 
-/// Index of a contig by name (linear scan; contig counts are modest).
-fn contig_index(asm: &Assembly, name: &str) -> usize {
-    asm.contigs.iter().position(|c| c.name == name).unwrap_or(usize::MAX)
+/// Stream contigs as FASTA with depth/circularity annotations in the header.
+pub fn write_fasta<W: std::io::Write>(asm: &Assembly, out: &mut W) -> std::io::Result<()> {
+    for c in &asm.contigs {
+        writeln!(
+            out,
+            ">{} len={} cov={:.1} circular={} repeat={}",
+            c.name,
+            c.seq.len(),
+            c.coverage,
+            if c.circular { "yes" } else { "no" },
+            if c.is_repeat { "yes" } else { "no" }
+        )?;
+        for chunk in c.seq.chunks(80) {
+            out.write_all(chunk)?;
+            out.write_all(b"\n")?;
+        }
+    }
+    Ok(())
 }
 
 /// Render contigs as FASTA with depth/circularity annotations in the header.

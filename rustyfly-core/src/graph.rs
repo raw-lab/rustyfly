@@ -12,7 +12,8 @@
 
 use crate::config::Params;
 use crate::overlap::Overlap;
-use crate::seq::{revcomp, Record};
+use crate::seq::revcomp;
+use crate::store::ReadStore;
 
 /// Vertex id: `read_index * 2 + orientation` (0 = forward, 1 = reverse).
 pub type Vid = u32;
@@ -70,6 +71,8 @@ pub struct Link {
 pub struct Assembly {
     pub contigs: Vec<Contig>,
     pub links: Vec<Link>,
+    /// Duplicated haplotype contigs moved out of the primary assembly.
+    pub alt: Vec<Contig>,
 }
 
 /// Directed arc `v -> w`: `w` starts `len` bases into `v`; they share `ol` bases.
@@ -96,7 +99,7 @@ pub(crate) struct StringGraph {
     /// Arcs sorted by `(v, len)`.
     pub arcs: Vec<Arc>,
     /// Per vertex: start offset into `arcs` (length `n_vtx + 1`).
-    idx: Vec<u32>,
+    idx: Vec<usize>,
 }
 
 /// End type of a unitig walk (miniasm nomenclature).
@@ -119,27 +122,40 @@ struct BubInfo {
 }
 
 impl StringGraph {
-    /// Build the graph from overlaps: mark contained reads, add every dovetail
-    /// as an arc pair (arc + reverse-complement twin), drop contained reads.
-    pub fn from_overlaps(reads: &[Record], overlaps: &[Overlap]) -> Self {
-        let n = reads.len();
-        let read_len: Vec<u32> = reads.iter().map(|r| r.seq.len() as u32).collect();
+    /// Build the graph from overlaps: mark contained reads, then add every
+    /// dovetail between two non-contained reads as an arc pair (arc +
+    /// reverse-complement twin). Arcs are only materialised for reads that
+    /// stay in the graph, so deep data (most reads contained) stays small.
+    pub fn from_overlaps(
+        read_len: Vec<u32>,
+        overlaps: &[Overlap],
+        extra_contained: &[(u32, u32)],
+    ) -> Self {
+        let n = read_len.len();
         let mut contained = vec![false; n];
         let mut contained_by = vec![u32::MAX; n];
-        let mut arcs: Vec<Arc> = Vec::with_capacity(overlaps.len() * 2);
+        for &(inner, outer) in extra_contained {
+            contained[inner as usize] = true;
+            contained_by[inner as usize] = outer;
+        }
+        let containment = crate::overlap::containment;
         for o in overlaps {
+            if let Some((inner, outer)) = containment(o) {
+                contained[inner as usize] = true;
+                contained_by[inner as usize] = outer;
+            }
+        }
+        let n_arcs = overlaps
+            .iter()
+            .filter(|o| !contained[o.q as usize] && !contained[o.t as usize])
+            .count();
+        let mut arcs: Vec<Arc> = Vec::with_capacity(n_arcs * 2);
+        for o in overlaps {
+            if contained[o.q as usize] || contained[o.t as usize] || containment(o).is_some() {
+                continue;
+            }
             let (ql, tl) = (o.q_len, o.t_len);
-            let (qs, qe, ts, te) = (o.q_start, o.q_end, o.t_start, o.t_end);
-            if qs <= ts && ql - qe <= tl - te {
-                contained[o.q as usize] = true;
-                contained_by[o.q as usize] = o.t;
-                continue;
-            }
-            if qs >= ts && ql - qe >= tl - te {
-                contained[o.t as usize] = true;
-                contained_by[o.t as usize] = o.q;
-                continue;
-            }
+            let (qs, ts) = (o.q_start, o.t_start);
             let tv = vid(o.t, !o.rev);
             let (fq, ft) = (o.first.0 as i64, o.first.1 as i64);
             let (lq, lt) = (o.last.0 as i64, o.last.1 as i64);
@@ -188,7 +204,7 @@ impl StringGraph {
         }
         let mut g = StringGraph {
             debug_dir: None,
-            names: reads.iter().map(|r| r.id.clone()).collect(),
+            names: Vec::new(),
             contained_by,
             read_len,
             read_del: contained,
@@ -199,8 +215,25 @@ impl StringGraph {
         g
     }
 
+    /// Enable per-stage snapshots into `dir` (read names are only kept then).
+    pub fn enable_debug(&mut self, dir: String, store: &ReadStore) {
+        self.names = (0..store.len())
+            .map(|i| store.name(i).to_string())
+            .collect();
+        self.debug_dir = Some(dir);
+    }
+
     /// Write live arcs and deleted reads to `<debug_dir>/<tag>.tsv`.
     pub fn snapshot(&self, tag: &str) {
+        if std::env::var_os("RUSTYFLY_STAGE_RSS").is_some() {
+            let (cur, peak) = crate::sys::rss();
+            eprintln!(
+                "STAGE {tag}: rss {} MB peak {} MB arcs {}",
+                cur >> 20,
+                peak >> 20,
+                self.arcs.len()
+            );
+        }
         let dir = match &self.debug_dir {
             Some(d) => d,
             None => return,
@@ -227,7 +260,11 @@ impl StringGraph {
                 s.push_str(&format!(
                     "D\t{}\t{}\n",
                     self.names[r],
-                    if by == u32::MAX { "-".to_string() } else { self.names[by as usize].clone() }
+                    if by == u32::MAX {
+                        "-".to_string()
+                    } else {
+                        self.names[by as usize].clone()
+                    }
                 ));
             }
         }
@@ -242,7 +279,7 @@ impl StringGraph {
     /// Arc index range of a vertex.
     #[inline]
     fn range(&self, v: Vid) -> std::ops::Range<usize> {
-        self.idx[v as usize] as usize..self.idx[v as usize + 1] as usize
+        self.idx[v as usize]..self.idx[v as usize + 1]
     }
 
     /// Live out-arcs of `v`.
@@ -275,7 +312,7 @@ impl StringGraph {
         self.arcs
             .sort_unstable_by(|a, b| a.v.cmp(&b.v).then(a.len.cmp(&b.len)).then(a.w.cmp(&b.w)));
         let nv = self.n_vtx();
-        let mut idx = vec![0u32; nv + 1];
+        let mut idx = vec![0usize; nv + 1];
         for a in &self.arcs {
             idx[a.v as usize + 1] += 1;
         }
@@ -295,7 +332,9 @@ impl StringGraph {
             }
             let tv = flip(a.w);
             let want = flip(a.v);
-            let ok = self.arcs[self.range(tv)].iter().any(|b| !b.del && b.w == want);
+            let ok = self.arcs[self.range(tv)]
+                .iter()
+                .any(|b| !b.del && b.w == want);
             if !ok {
                 kill.push(i);
             }
@@ -304,6 +343,18 @@ impl StringGraph {
             self.arcs[i].del = true;
         }
         kill.len()
+    }
+
+    /// Set the deleted flag of arc `i` and of its reverse-complement twin.
+    fn set_arc_pair(&mut self, i: usize, del: bool) {
+        let a = self.arcs[i];
+        self.arcs[i].del = del;
+        let (tv, tw) = (flip(a.w), flip(a.v));
+        for j in self.range(tv) {
+            if self.arcs[j].w == tw {
+                self.arcs[j].del = del;
+            }
+        }
     }
 
     /// Mark a read (both orientations, all arcs) deleted.
@@ -428,7 +479,55 @@ impl StringGraph {
         }
     }
 
-    /// Remove short dead-end paths (at most `max_ext` reads).
+    /// How far back (bases from its first read to `u`) the branch entering
+    /// `u` from predecessor `p` reaches before it dead-ends, or `None` if it
+    /// is not a short dead-end branch (it runs on past `max_ext` reads or
+    /// into a branching vertex).
+    fn branch_reach(&self, p: Vid, u: Vid, max_ext: usize) -> Option<u64> {
+        let mut d = self.arc(p, u)?.len as u64;
+        let mut cur = p;
+        for _ in 0..max_ext {
+            let mut preds = self.out(flip(cur)).map(|a| flip(a.w));
+            let q = match (preds.next(), preds.next()) {
+                (None, _) => return Some(d),
+                (Some(q), None) => q,
+                _ => return None,
+            };
+            if self.out_n(q) != 1 {
+                return None;
+            }
+            d += self.arc(q, cur)?.len as u64;
+            cur = q;
+        }
+        None
+    }
+
+    /// Is the dead-end `path` (first read without predecessors) outreached
+    /// where it joins the graph? Another branch into the junction must run
+    /// on into the graph, or dead-end further back. At the true end of a
+    /// linear molecule every branch is such a short dead end (reads ending
+    /// at staggered positions); the one reaching furthest is kept, so
+    /// repeated tip cutting does not erode the end.
+    fn outreached(&self, path: &[Vid], max_ext: usize) -> bool {
+        let x = *path.last().unwrap();
+        let mut reach = 0u64;
+        for pair in path.windows(2) {
+            reach += self.arc(pair[0], pair[1]).map_or(0, |a| a.len as u64);
+        }
+        self.out(x).any(|a| {
+            let (u, tr) = (a.w, reach + a.len as u64);
+            self.out(flip(u)).map(|b| flip(b.w)).any(|p| {
+                p != x
+                    && match self.branch_reach(p, u, max_ext) {
+                        None => true,
+                        Some(r) => r > tr || (r == tr && p < path[0]),
+                    }
+            })
+        })
+    }
+
+    /// Remove short dead-end paths (at most `max_ext` reads): isolated
+    /// fragments, and branches outreached where they join the graph.
     pub fn cut_tips(&mut self, max_ext: usize) -> usize {
         let mut cnt = 0;
         let mut path = Vec::new();
@@ -439,8 +538,14 @@ impl StringGraph {
             if self.in_n(v) != 0 {
                 continue;
             }
-            if self.extend(v, max_ext, &mut path) == End::Mergeable {
-                continue;
+            match self.extend(v, max_ext, &mut path) {
+                End::Mergeable => continue,
+                End::Tip => {}
+                End::MultiOut | End::MultiNei => {
+                    if !self.outreached(&path, max_ext) {
+                        continue;
+                    }
+                }
             }
             for &x in &path.clone() {
                 self.del_read(read_of(x));
@@ -481,19 +586,77 @@ impl StringGraph {
         cnt
     }
 
+    /// Vertices reachable from `v` within `max_dist` bases (at most `cap` of
+    /// them), with the shortest distance found, starting at offset `d0`.
+    fn reach(&self, v: Vid, d0: u32, max_dist: u32, cap: usize) -> Vec<(Vid, u32)> {
+        let mut seen: Vec<(Vid, u32)> = vec![(v, d0)];
+        let mut i = 0;
+        while i < seen.len() && seen.len() < cap {
+            let (x, d) = seen[i];
+            i += 1;
+            for a in self.out(x) {
+                let nd = d + a.len;
+                if nd > max_dist {
+                    continue;
+                }
+                match seen.iter_mut().find(|s| s.0 == a.w) {
+                    Some(s) => s.1 = s.1.min(nd),
+                    None => seen.push((a.w, nd)),
+                }
+            }
+        }
+        seen
+    }
+
+    /// Do the arcs `v -> best` and `v -> alt` open the two branches of a
+    /// bubble? True when `alt` cannot be reached from `best` (so `v -> alt`
+    /// is not a transitive shortcut) but both branches meet again within
+    /// `max_dist` at about the same distance from `v` — the signature of a
+    /// heterozygous indel or structural variant, where reads of the two
+    /// haplotypes stop overlapping across the variant.
+    fn opens_bubble(&self, best: &Arc, alt: &Arc, max_dist: u32) -> bool {
+        const CAP: usize = 96;
+        let ra = self.reach(best.w, best.len, max_dist, CAP);
+        // A transitive shortcut, or a cycle back through the fork (circular
+        // molecules, tandem arrays): not a bubble.
+        if ra.iter().any(|s| s.0 == alt.w || s.0 == best.v) {
+            return false;
+        }
+        let rb = self.reach(alt.w, alt.len, max_dist, CAP);
+        if rb.iter().any(|s| s.0 == best.v) {
+            return false;
+        }
+        rb.iter().skip(1).any(|&(u, db)| {
+            ra.iter().any(|&(x, da)| {
+                if x != u {
+                    return false;
+                }
+                let (lo, hi) = (da.min(db), da.max(db));
+                hi - lo <= (hi / 10 + 1000).max(12_000)
+            })
+        })
+    }
+
     /// At branching vertices drop arcs whose overlap is much shorter than the
     /// best one (repeat-induced false overlaps are bounded by repeat length).
-    pub fn del_short(&mut self, ratio: f32) -> usize {
+    /// Arcs opening a haplotype bubble are kept for the bubble popper:
+    /// dropping one branch at the fork would leave it as a dangling path.
+    pub fn del_short(&mut self, ratio: f32, bubble_dist: u32) -> usize {
         let mut n = 0;
         for v in 0..self.n_vtx() as Vid {
             let live: Vec<usize> = self.range(v).filter(|&i| !self.arcs[i].del).collect();
             if live.len() < 2 {
                 continue;
             }
-            let best = live.iter().map(|&i| self.arcs[i].ol).max().unwrap();
-            let thres = (best as f32 * ratio + 0.499) as u32;
+            let bi = *live
+                .iter()
+                .max_by_key(|&&i| (self.arcs[i].ol, std::cmp::Reverse(i)))
+                .unwrap();
+            let best = self.arcs[bi];
+            let thres = (best.ol as f32 * ratio + 0.499) as u32;
             for &i in &live {
-                if self.arcs[i].ol < thres {
+                let a = self.arcs[i];
+                if a.ol < thres && !(bubble_dist > 0 && self.opens_bubble(&best, &a, bubble_dist)) {
                     self.arcs[i].del = true;
                     n += 1;
                 }
@@ -551,11 +714,7 @@ impl StringGraph {
         };
         let mut n_pending: i64 = 0;
         let mut ok = false;
-        'sweep: loop {
-            let v = match stack.pop() {
-                Some(x) => x,
-                None => break,
-            };
+        'sweep: while let Some(v) = stack.pop() {
             let (d, c, dm) = (
                 info[v as usize].d,
                 info[v as usize].c,
@@ -602,7 +761,13 @@ impl StringGraph {
                     }
                 }
                 let t = &mut info[w as usize];
-                t.r = t.r.saturating_sub(1);
+                // Push a vertex once, when its last in-arc has been seen (more
+                // arrivals than counted in-arcs would otherwise re-push it and
+                // let tangles grow the sweep exponentially).
+                if t.r == 0 {
+                    continue;
+                }
+                t.r -= 1;
                 if t.r == 0 {
                     if self.out_n(w) == 0 {
                         aborted = true; // reached a dead end
@@ -619,14 +784,16 @@ impl StringGraph {
                 // A genuine bubble's branches span the same stretch of genome;
                 // branches of very different length are a repeat tangle.
                 let t = &info[stack[0] as usize];
-                ok = t.dmax - t.d <= t.dmax / 10 + 1000;
+                // A heterozygous structural variant makes the branches
+                // differ by up to ~10 kb; a repeat tangle by far more.
+                ok = t.dmax - t.d <= (t.dmax / 10 + 1000).max(12_000);
                 break;
             }
         }
         if ok {
             let sink = stack[0];
             for &i in &traversed {
-                self.arcs[i].del = true;
+                self.set_arc_pair(i, true);
             }
             let mut x = sink;
             let mut guard = 0usize;
@@ -634,7 +801,7 @@ impl StringGraph {
                 let u = info[x as usize].p;
                 for i in self.range(u) {
                     if self.arcs[i].w == x {
-                        self.arcs[i].del = false;
+                        self.set_arc_pair(i, false);
                     }
                 }
                 x = u;
@@ -653,7 +820,7 @@ impl StringGraph {
         self.transitive_reduction(p.gap_fuzz);
         self.snapshot("s1_transred");
         let max_ext = 4;
-        let bub = 50_000;
+        let bub = 100_000;
         if p.rna {
             return;
         }
@@ -663,8 +830,9 @@ impl StringGraph {
         // repeat, so it is much shorter than the true successor's overlap,
         // which runs on into unique sequence. Popping bubbles before this
         // step lets a sweep through the repeat tangle discard the true path.
+        let keep_bubbles = if p.keep_haplotypes { 0 } else { bub };
         for r in [0.5f32, 0.6, 0.7] {
-            if self.del_short(r) > 0 {
+            if self.del_short(r, keep_bubbles) > 0 {
                 self.cut_tips(max_ext);
             }
             self.snapshot(&format!("s3_short{}", (r * 10.0) as u32));
@@ -685,7 +853,7 @@ impl StringGraph {
     }
 
     /// Contract unitigs and lay out their sequences.
-    pub fn unitigs(&self, reads: &[Record], p: &Params) -> Assembly {
+    pub fn unitigs(&self, reads: &ReadStore, p: &Params) -> Assembly {
         let nv = self.n_vtx();
         let mut used = vec![false; nv];
         let mut paths: Vec<(Vec<Vid>, bool)> = Vec::new();
@@ -704,6 +872,14 @@ impl StringGraph {
                 continue;
             }
             if self.out_n(v) == 0 && self.in_n(v) == 0 {
+                // An isolated read is noise in a genome, but in transcript
+                // data it is the full-length representative of its molecule
+                // (every other read of it contained): keep one strand.
+                if p.rna && !used[flip(v) as usize] && is_fwd(v) {
+                    used[v as usize] = true;
+                    used[flip(v) as usize] = true;
+                    paths.push((vec![v], false));
+                }
                 continue;
             }
             if is_internal(v) {
@@ -756,11 +932,7 @@ impl StringGraph {
         }
 
         // Lay out sequences.
-        let min_len = if p.rna {
-            100
-        } else {
-            p.min_overlap.max(500)
-        };
+        let min_len = if p.rna { 100 } else { p.min_overlap.max(500) };
         let mut contigs: Vec<Contig> = Vec::new();
         for (path, circular) in paths {
             if path.len() < 2 && !p.rna {
@@ -782,16 +954,20 @@ impl StringGraph {
             });
         }
         // Longest first, then name.
-        contigs.sort_by(|a, b| b.seq.len().cmp(&a.seq.len()));
+        contigs.sort_by_key(|c| std::cmp::Reverse(c.seq.len()));
         for (i, c) in contigs.iter_mut().enumerate() {
             c.name = format!("contig_{}", i + 1);
         }
         let links = self.links(&contigs);
-        Assembly { contigs, links }
+        Assembly {
+            contigs,
+            links,
+            alt: Vec::new(),
+        }
     }
 
     /// Concatenate read prefixes along a path (exact anchor offsets).
-    pub fn layout(&self, reads: &[Record], path: &[Vid], circular: bool) -> Vec<u8> {
+    pub fn layout(&self, reads: &ReadStore, path: &[Vid], circular: bool) -> Vec<u8> {
         let mut seq: Vec<u8> = Vec::new();
         let n = path.len();
         for i in 0..n {
@@ -851,50 +1027,227 @@ impl StringGraph {
 }
 
 /// The read sequence in a vertex's orientation.
-pub(crate) fn oriented_seq(reads: &[Record], v: Vid) -> Vec<u8> {
-    let r = &reads[read_of(v) as usize].seq;
+pub(crate) fn oriented_seq(reads: &ReadStore, v: Vid) -> Vec<u8> {
+    let r = reads.seq(read_of(v) as usize);
     if is_fwd(v) {
-        r.clone()
+        r
     } else {
-        revcomp(r)
+        revcomp(&r)
     }
 }
 
+/// Length of the repeating unit if `seq` consists of `n >= 2` direct copies
+/// of it: most repeated minimizers recur at one offset `d` with `n*d ~ len`.
+fn tandem_unit(seq: &[u8]) -> Option<usize> {
+    use std::collections::HashMap;
+    let sk = crate::minimizer::sketch(seq, 15, 10);
+    if sk.len() < 50 {
+        return None;
+    }
+    let mut at: HashMap<u64, Vec<(u32, bool)>> = HashMap::new();
+    for m in &sk {
+        at.entry(m.hash).or_default().push((m.pos, m.strand));
+    }
+    let len = seq.len() as f64;
+    let mut diffs: Vec<u32> = Vec::new();
+    for v in at.values() {
+        for w in v.windows(2) {
+            if w[0].1 == w[1].1 {
+                diffs.push(w[1].0 - w[0].0);
+            }
+        }
+    }
+    // Need a sizeable share of the sketch repeated (copies of a noisy draft
+    // share fewer minimizers, so 2% suffices).
+    if (diffs.len() as f64) < 0.02 * sk.len() as f64 {
+        return None;
+    }
+    diffs.sort_unstable();
+    // Densest offset window of +-0.5%.
+    let (mut best, mut best_d, mut lo) = (0usize, 0u32, 0usize);
+    for hi in 0..diffs.len() {
+        while (diffs[hi] - diffs[lo]) as f64 > 0.01 * diffs[hi] as f64 {
+            lo += 1;
+        }
+        if hi + 1 - lo > best {
+            best = hi + 1 - lo;
+            best_d = diffs[(lo + hi) / 2];
+        }
+    }
+    if (best as f64) < 0.6 * diffs.len() as f64 || best_d == 0 {
+        return None;
+    }
+    let copies = (len / best_d as f64).round();
+    if copies < 2.0 || (len - copies * best_d as f64).abs() > 0.02 * len {
+        return None;
+    }
+    Some((len / copies).round() as usize)
+}
+
 /// Build, simplify, and lay out the assembly graph.
-pub fn assemble_graph(reads: &[Record], overlaps: &[Overlap], p: &Params) -> Assembly {
-    let mut g = StringGraph::from_overlaps(reads, overlaps);
+pub fn assemble_graph(reads: &ReadStore, overlaps: &[Overlap], p: &Params) -> Assembly {
+    let mut g = StringGraph::from_overlaps(reads.lengths(), overlaps, &[]);
     g.simplify(p);
     g.unitigs(reads, p)
 }
 
 impl Assembly {
+    /// Reduce circular contigs that are several head-to-tail copies of one
+    /// unit (a small high-depth element such as an organelle, plasmid or
+    /// phage read through more than once by reads longer than itself) to a
+    /// single unit. Returns the number of contigs collapsed.
+    pub fn collapse_tandem_circles(&mut self) -> usize {
+        let mut n = 0usize;
+        for c in self.contigs.iter_mut() {
+            if !c.circular || c.seq.len() < 2000 || c.seq.len() > 4_000_000 {
+                continue;
+            }
+            if let Some(unit) = tandem_unit(&c.seq) {
+                c.seq.truncate(unit);
+                n += 1;
+            }
+        }
+        n
+    }
+
     /// Serialise the assembly graph to GFA v1.
     pub fn to_gfa(&self) -> String {
-        let mut s = String::from("H\tVN:Z:1.0\n");
+        let mut v = Vec::new();
+        let _ = self.write_gfa(&mut v);
+        String::from_utf8(v).unwrap_or_default()
+    }
+
+    /// Stream the assembly graph as GFA v1.
+    pub fn write_gfa<W: std::io::Write>(&self, out: &mut W) -> std::io::Result<()> {
+        out.write_all(b"H\tVN:Z:1.0\n")?;
         for c in &self.contigs {
-            let seq = std::str::from_utf8(&c.seq).unwrap_or("*");
-            s.push_str(&format!(
-                "S\t{}\t{}\tLN:i:{}\tdp:f:{:.1}\n",
-                c.name,
-                seq,
-                c.seq.len(),
-                c.coverage
-            ));
+            write!(out, "S\t{}\t", c.name)?;
+            out.write_all(&c.seq)?;
+            writeln!(out, "\tLN:i:{}\tdp:f:{:.1}", c.seq.len(), c.coverage)?;
         }
         for l in &self.links {
             let fo = if l.from_fwd { '+' } else { '-' };
             let to = if l.to_fwd { '+' } else { '-' };
-            s.push_str(&format!(
-                "L\t{}\t{}\t{}\t{}\t{}M\n",
+            writeln!(
+                out,
+                "L\t{}\t{}\t{}\t{}\t{}M",
                 self.contigs[l.from].name, fo, self.contigs[l.to].name, to, l.overlap
-            ));
+            )?;
         }
         // A circular contig links to itself.
         for c in &self.contigs {
             if c.circular {
-                s.push_str(&format!("L\t{}\t+\t{}\t+\t0M\n", c.name, c.name));
+                writeln!(out, "L\t{}\t+\t{}\t+\t0M", c.name, c.name)?;
             }
         }
-        s
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tandem_tests {
+    use super::tandem_unit;
+
+    fn rand_seq(n: usize, mut s: u64) -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                b"ACGT"[(s & 3) as usize]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn finds_repeated_units_only() {
+        let u = rand_seq(16_500, 11);
+        let two: Vec<u8> = u.iter().chain(u.iter()).copied().collect();
+        assert_eq!(tandem_unit(&two), Some(16_500));
+        let three: Vec<u8> = u.iter().chain(u.iter()).chain(u.iter()).copied().collect();
+        assert_eq!(tandem_unit(&three), Some(16_500));
+        assert_eq!(tandem_unit(&u), None);
+        // A circle with one internal 2 kb repeat is not a tandem copy.
+        let mut g = rand_seq(60_000, 5);
+        let r = g[1000..3000].to_vec();
+        g[40_000..42_000].copy_from_slice(&r);
+        assert_eq!(tandem_unit(&g), None);
+    }
+}
+
+#[cfg(test)]
+mod bubble_tests {
+    use super::*;
+    use crate::config::{Params, ReadType};
+
+    /// Reads of 40 kb every 3 kb over 360 kb of a diploid genome with a
+    /// heterozygous structural variant at 175 kb: reads spanning it come from
+    /// one haplotype or the other, and reads of different haplotypes stop
+    /// overlapping across it. The first hap-2 read overlaps the fork read by
+    /// less than 0.7x the hap-1 successor's overlap.
+    fn sv_layout() -> (Vec<u32>, Vec<Overlap>) {
+        const L: u32 = 40_000;
+        const SV: u32 = 175_000;
+        let starts: Vec<u32> = (0..=120).map(|i| i * 3000).collect();
+        let hap: Vec<u8> = starts
+            .iter()
+            .map(|&s| {
+                if !(s < SV && SV < s + L) {
+                    0
+                } else if [150_000, 156_000, 162_000, 168_000, 174_000].contains(&s) {
+                    2
+                } else {
+                    1
+                }
+            })
+            .collect();
+        let mut ov = Vec::new();
+        for i in 0..starts.len() {
+            for j in i + 1..starts.len() {
+                let (si, sj) = (starts[i], starts[j]);
+                if sj >= si + L - 2000 {
+                    break;
+                }
+                if hap[i] != 0 && hap[j] != 0 && hap[i] != hap[j] {
+                    continue;
+                }
+                let ol = si + L - sj;
+                ov.push(Overlap {
+                    q: i as u32,
+                    t: j as u32,
+                    rev: false,
+                    q_len: L,
+                    t_len: L,
+                    q_start: sj - si,
+                    q_end: L,
+                    t_start: 0,
+                    t_end: ol,
+                    first: (sj - si, 0),
+                    last: (L - 17, ol - 17),
+                    n_anchors: ol / 50,
+                    divergence: 0.01,
+                });
+            }
+        }
+        (vec![L; starts.len()], ov)
+    }
+
+    #[test]
+    fn heterozygous_sv_bubble_is_popped_not_broken() {
+        let (lens, ov) = sv_layout();
+        let mut g = StringGraph::from_overlaps(lens, &ov, &[]);
+        let p = Params::for_read_type(ReadType::NanoHq);
+        g.simplify(&p);
+        // One unbranched path: a single read starts it and a single read ends it.
+        let live: Vec<u32> = (0..g.read_len.len() as u32)
+            .filter(|&r| !g.read_del[r as usize])
+            .collect();
+        let starts = live.iter().filter(|&&r| g.in_n(vid(r, true)) == 0).count();
+        let ends = live.iter().filter(|&&r| g.out_n(vid(r, true)) == 0).count();
+        let branching = live
+            .iter()
+            .filter(|&&r| g.out_n(vid(r, true)) > 1 || g.in_n(vid(r, true)) > 1)
+            .count();
+        assert_eq!((starts, ends, branching), (1, 1, 0));
     }
 }

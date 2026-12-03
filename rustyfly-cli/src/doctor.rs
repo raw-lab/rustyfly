@@ -17,10 +17,7 @@ pub fn run() -> i32 {
     failures += check("rustc/cargo build toolchain", check_build_info());
     failures += check("temp directory writable", check_tempdir());
     failures += check("gzip (flate2) round-trip", check_gzip());
-    failures += check(
-        "thread pool configuration",
-        check_threads(),
-    );
+    failures += check("thread pool configuration", check_threads());
     failures += check("minimizer sketching", check_sketch());
     failures += check("banded alignment", check_align());
     failures += check("end-to-end assembly (synthetic)", check_assembly());
@@ -139,7 +136,7 @@ fn check_align() -> Result<String, String> {
 
 /// Build a synthetic two-genome metagenome, assemble it, and confirm contigs.
 fn check_assembly() -> Result<String, String> {
-    let reads = synthetic_reads();
+    let reads = rustyfly_core::store::ReadStore::from_records(&synthetic_reads());
     let mut p = Params::for_read_type(ReadType::NanoRaw);
     p.enable_meta();
     p.min_overlap = 500;
@@ -162,7 +159,7 @@ fn check_assembly() -> Result<String, String> {
 /// Phase a synthetic *two-strain single genome* and confirm the phaser actually
 /// SEPARATES it into distinct strains (not merely that it runs).
 fn check_phasing() -> Result<String, String> {
-    let reads = synthetic_strain_reads();
+    let reads = rustyfly_core::store::ReadStore::from_records(&synthetic_strain_reads());
     let mut p = Params::for_read_type(ReadType::PacbioHifi);
     p.min_overlap = 800;
     let (asm, _) = assemble(&reads, &p, &|_| {}).map_err(|e| e.to_string())?;
@@ -218,9 +215,8 @@ impl Rng {
 fn synthetic_reads() -> Vec<Record> {
     let mut rng = Rng(0x9E3779B97F4A7C15);
     // Two reference genomes.
-    let make_genome = |rng: &mut Rng, len: usize| -> Vec<u8> {
-        (0..len).map(|_| rng.base()).collect()
-    };
+    let make_genome =
+        |rng: &mut Rng, len: usize| -> Vec<u8> { (0..len).map(|_| rng.base()).collect() };
     let g1 = make_genome(&mut rng, 6000);
     let g2 = make_genome(&mut rng, 5000);
 

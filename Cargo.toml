@@ -3,7 +3,7 @@ resolver = "2"
 members = ["rustyfly-core", "rustyfly-cli"]
 
 [workspace.package]
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 rust-version = "1.75"
 license = "CC-BY-NC-4.0"

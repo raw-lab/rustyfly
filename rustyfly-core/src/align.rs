@@ -110,7 +110,7 @@ pub fn banded_align(a: &[u8], b: &[u8], band: usize) -> Alignment {
         for j in lo..=hi {
             let off = idx(0, j);
             prev[off] = GAP * j as i32;
-            tb[0 * row_w + off] = 2; // came from left (insertions)
+            tb[off] = 2; // row 0: came from left (insertions)
         }
     }
 
@@ -129,7 +129,11 @@ pub fn banded_align(a: &[u8], b: &[u8], band: usize) -> Alignment {
                 if in_band(i - 1, j as isize - 1) {
                     let pv = prev[idx(i - 1, j - 1)];
                     if pv > NEG {
-                        let s = if a[i - 1] == b[j - 1] { MATCH } else { MISMATCH };
+                        let s = if a[i - 1] == b[j - 1] {
+                            MATCH
+                        } else {
+                            MISMATCH
+                        };
                         let cand = pv + s;
                         if cand > best {
                             best = cand;

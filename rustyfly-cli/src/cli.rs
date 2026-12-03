@@ -102,6 +102,9 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     let mut keep_haps = false;
     let mut min_af: f32 = 0.2;
     let mut min_rq: Option<f32> = None;
+    let mut max_mem: Option<u64> = None;
+    let mut batch: Option<u64> = None;
+    let mut max_ovl: Option<usize> = None;
 
     let mut i = 0usize;
     while i < rest.len() {
@@ -198,6 +201,31 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                 );
                 i += 1;
             }
+            "--max-mem" | "--memory" => {
+                i += 1;
+                let v = req(rest, i, a)?;
+                let v = v.trim_end_matches(['b', 'B']);
+                max_mem = Some(parse_size(v).map_err(|e| format!("--max-mem: {e}"))?);
+                if max_mem == Some(0) {
+                    return Err("--max-mem must be > 0".into());
+                }
+                i += 1;
+            }
+            "--batch-size" => {
+                i += 1;
+                batch =
+                    Some(parse_size(&req(rest, i, a)?).map_err(|e| format!("--batch-size: {e}"))?);
+                i += 1;
+            }
+            "--max-overlaps" => {
+                i += 1;
+                max_ovl = Some(
+                    req(rest, i, a)?
+                        .parse()
+                        .map_err(|_| "invalid --max-overlaps".to_string())?,
+                );
+                i += 1;
+            }
             "--meta" => {
                 meta = true;
                 i += 1;
@@ -256,12 +284,22 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     }
     if let Some(md) = max_div {
         params.max_divergence = md;
+        params.auto_divergence = false;
     }
     if let Some(q) = min_rq {
         if !(0.0..=1.0).contains(&q) {
             return Err("--min-rq must be in 0..=1".into());
         }
         params.min_rq = q;
+    }
+    if let Some(m) = max_mem {
+        params.max_mem = m;
+    }
+    if let Some(b) = batch {
+        params.batch_bases = b;
+    }
+    if let Some(c) = max_ovl {
+        params.max_overlaps_per_read = c;
     }
 
     let run = Box::new(RunArgs {
@@ -334,6 +372,13 @@ COMMON OPTIONS:
       --rna,
       --metatranscriptome  Metatranscriptomic mode (keep isoforms & short tx).
       --keep-haplotypes    Do not collapse divergent bubbles.
+      --max-mem SIZE       Memory ceiling (e.g. 64g); default: available RAM or
+                           the job/cgroup limit. Index batches and polishing
+                           groups are sized to fit.
+      --batch-size SIZE    Read bases per overlap-index batch (e.g. 8g);
+                           default: derived from --max-mem.
+      --max-overlaps N     Overlaps kept per read, longest first (default: 16x
+                           estimated depth, 256..4096).
   -a, --min-allele-freq F  Minor-allele freq for phasing SNPs (default 0.20).
   -h, --help               Show this help.
   -V, --version            Show version.
@@ -359,9 +404,12 @@ EXAMPLES:
   rustyfly --pacbio-hifi run1.fq.gz run2.fq.gz run3.fq.gz -o asm_all -t 16
 
   # 7) Strain phasing of a nanopore metagenome
-  rustyfly phase --nano-raw reads.fq.gz -o phased --meta -a 0.15 -t 8
+  rustyfly phase --nano-hq reads.fq.gz -o phased --meta -a 0.15 -t 8
 
-  # 8) Verify the install end-to-end (runs a tiny internal assembly)
+  # 8) Large eukaryote (2.3 Gb, ONT R10, 100+ Gb of reads) on a 256 GB node
+  rustyfly --nano-hq reads/*.fastq.gz -o asm_euk -g 2.3g -t 48 --max-mem 230g
+
+  # 9) Verify the install end-to-end (runs a tiny internal assembly)
   rustyfly doctor
 
 CITATION:
@@ -372,5 +420,9 @@ CITATION:
 
 /// Print the version line.
 pub fn print_version() {
-    println!("rustyfly {} (rustyfly-core {})", env!("CARGO_PKG_VERSION"), rustyfly_core::VERSION);
+    println!(
+        "rustyfly {} (rustyfly-core {})",
+        env!("CARGO_PKG_VERSION"),
+        rustyfly_core::VERSION
+    );
 }

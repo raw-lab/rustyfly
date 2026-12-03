@@ -48,14 +48,29 @@ pub fn normalize_base(b: u8) -> u8 {
 /// 2-bit code for a base, or `None` for ambiguous bases.
 #[inline]
 pub fn base_to_code(b: u8) -> Option<u8> {
-    match b {
-        b'A' | b'a' => Some(0),
-        b'C' | b'c' => Some(1),
-        b'G' | b'g' => Some(2),
-        b'T' | b't' | b'U' | b'u' => Some(3),
-        _ => None,
+    let c = BASE_CODE[b as usize];
+    if c < 4 {
+        Some(c)
+    } else {
+        None
     }
 }
+
+/// 2-bit code per byte (`A`/`C`/`G`/`T`/`U`, either case); 4 = not a base.
+static BASE_CODE: [u8; 256] = {
+    let mut t = [4u8; 256];
+    t[b'A' as usize] = 0;
+    t[b'a' as usize] = 0;
+    t[b'C' as usize] = 1;
+    t[b'c' as usize] = 1;
+    t[b'G' as usize] = 2;
+    t[b'g' as usize] = 2;
+    t[b'T' as usize] = 3;
+    t[b't' as usize] = 3;
+    t[b'U' as usize] = 3;
+    t[b'u' as usize] = 3;
+    t
+};
 
 /// Inverse of [`base_to_code`].
 #[inline]
@@ -105,9 +120,9 @@ impl Default for ReadFilter {
 }
 
 /// Input container detected from the first decompressed bytes.
-enum Format {
-    Fastx(Box<dyn Read>),
-    Bam(Box<dyn Read>),
+pub(crate) enum Format {
+    Fastx(Box<dyn Read + Send>),
+    Bam(Box<dyn Read + Send>),
 }
 
 /// Blocks decompressed per parallel batch (each BGZF block inflates to <= 64 KiB).
@@ -174,7 +189,8 @@ impl ParBgzfReader {
         let mut body = vec![0u8; rest];
         self.inner.read_exact(&mut body)?;
         let n = body.len();
-        let isize = u32::from_le_bytes([body[n - 4], body[n - 3], body[n - 2], body[n - 1]]) as usize;
+        let isize =
+            u32::from_le_bytes([body[n - 4], body[n - 3], body[n - 2], body[n - 1]]) as usize;
         body.truncate(n - 8);
         Ok(Some((body, isize)))
     }
@@ -203,7 +219,10 @@ impl ParBgzfReader {
                 Ok(out)
             })
             .collect();
-        let total: usize = parts.iter().map(|r| r.as_ref().map_or(0, |v| v.len())).sum();
+        let total: usize = parts
+            .iter()
+            .map(|r| r.as_ref().map_or(0, |v| v.len()))
+            .sum();
         let mut cur = Vec::with_capacity(total);
         for part in parts {
             cur.extend_from_slice(&part?);
@@ -229,7 +248,7 @@ impl Read for ParBgzfReader {
 }
 
 /// Open a (possibly gzip/BGZF-compressed) file as a byte stream.
-fn open_stream(path: &Path, gz: bool, bgzf: bool) -> std::io::Result<Box<dyn Read>> {
+fn open_stream(path: &Path, gz: bool, bgzf: bool) -> std::io::Result<Box<dyn Read + Send>> {
     let f = File::open(path)?;
     Ok(if bgzf {
         Box::new(ParBgzfReader::new(f))
@@ -241,7 +260,7 @@ fn open_stream(path: &Path, gz: bool, bgzf: bool) -> std::io::Result<Box<dyn Rea
 }
 
 /// Open a file, transparently decompressing gzip/BGZF and recognising BAM.
-fn open_detect(path: &Path) -> Result<Format> {
+pub(crate) fn open_detect(path: &Path) -> Result<Format> {
     let ctx = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
     let mut f = File::open(path).map_err(ctx)?;
     let mut hdr = [0u8; 16];
@@ -281,7 +300,7 @@ fn open_detect(path: &Path) -> Result<Format> {
 /// Streaming reader over FASTA or FASTQ (auto-detected from the first non-blank
 /// character: `>` = FASTA, `@` = FASTQ).
 pub struct FastxReader {
-    inner: BufReader<Box<dyn Read>>,
+    inner: BufReader<Box<dyn Read + Send>>,
     peeked: Option<String>,
     is_fastq: Option<bool>,
 }
@@ -298,7 +317,7 @@ impl FastxReader {
         }
     }
 
-    fn from_reader(r: Box<dyn Read>) -> Self {
+    pub(crate) fn from_reader(r: Box<dyn Read + Send>) -> Self {
         Self {
             inner: BufReader::with_capacity(1 << 20, r),
             peeked: None,
@@ -361,7 +380,10 @@ impl FastxReader {
                 .ok_or_else(|| Error::Parse(format!("missing quality line in '{id}'")))?;
             let seq: Vec<u8> = seq_line.bytes().map(normalize_base).collect();
             let qual: Vec<u8> = if qual_line.len() == seq.len() {
-                qual_line.bytes().map(|c| c.saturating_sub(33).min(93)).collect()
+                qual_line
+                    .bytes()
+                    .map(|c| c.saturating_sub(33).min(93))
+                    .collect()
             } else {
                 Vec::new()
             };
@@ -398,14 +420,12 @@ impl FastxReader {
 }
 
 /// 4-bit BAM nucleotide code to ASCII (`=ACMGRSVTWYHKDBN`), normalized to ACGTN.
-const BAM_NT: [u8; 16] = [
-    b'N', b'A', b'C', b'N', b'G', b'N', b'N', b'N', b'T', b'N', b'N', b'N', b'N', b'N', b'N', b'N',
-];
+const BAM_NT: [u8; 16] = *b"NACNGNNNTNNNNNNN";
 
 /// Streaming reader over unaligned (or aligned) BAM. Secondary and
 /// supplementary records are skipped; the PacBio `rq` tag is honoured.
 pub struct BamReader {
-    inner: BufReader<Box<dyn Read>>,
+    inner: BufReader<Box<dyn Read + Send>>,
     buf: Vec<u8>,
     filter: ReadFilter,
     /// Records rejected by the filter so far.
@@ -432,7 +452,7 @@ impl BamReader {
     }
 
     /// Wrap a stream positioned just after the `BAM\1` magic.
-    fn from_stream(r: Box<dyn Read>, filter: ReadFilter) -> Result<Self> {
+    pub(crate) fn from_stream(r: Box<dyn Read + Send>, filter: ReadFilter) -> Result<Self> {
         let mut inner = BufReader::with_capacity(1 << 20, r);
         let mut b4 = [0u8; 4];
         inner.read_exact(&mut b4)?;
@@ -460,13 +480,14 @@ impl BamReader {
     pub fn next_record(&mut self) -> Result<Option<Record>> {
         loop {
             let mut b4 = [0u8; 4];
-            match read_exact_or_eof(&mut self.inner, &mut b4)? {
-                false => return Ok(None),
-                true => {}
+            if !read_exact_or_eof(&mut self.inner, &mut b4)? {
+                return Ok(None);
             }
             let bs = le_i32(&b4);
             if bs < 32 {
-                return Err(Error::Parse(format!("corrupt BAM record (block_size {bs})")));
+                return Err(Error::Parse(format!(
+                    "corrupt BAM record (block_size {bs})"
+                )));
             }
             self.buf.resize(bs as usize, 0);
             self.inner.read_exact(&mut self.buf)?;
@@ -482,9 +503,11 @@ impl BamReader {
             }
             let name = String::from_utf8_lossy(&rec[p..name_end.saturating_sub(1)]).into_owned();
             p = name_end + 4 * n_cigar;
-            let seq_bytes = (l_seq + 1) / 2;
+            let seq_bytes = l_seq.div_ceil(2);
             if p + seq_bytes + l_seq > rec.len() {
-                return Err(Error::Parse(format!("corrupt BAM record '{name}' (sequence)")));
+                return Err(Error::Parse(format!(
+                    "corrupt BAM record '{name}' (sequence)"
+                )));
             }
             // Secondary / supplementary alignments repeat the primary read.
             if flag & 0x900 != 0 || l_seq == 0 {
@@ -585,7 +608,10 @@ fn find_rq(aux: &[u8]) -> Result<Option<f32>> {
 }
 
 /// Read all records from one input path (FASTA, FASTQ, gzip, or BAM).
-pub fn read_path_filtered<P: AsRef<Path>>(path: P, filter: ReadFilter) -> Result<(Vec<Record>, usize)> {
+pub fn read_path_filtered<P: AsRef<Path>>(
+    path: P,
+    filter: ReadFilter,
+) -> Result<(Vec<Record>, usize)> {
     let mut out = Vec::new();
     let mut filtered = 0usize;
     match open_detect(path.as_ref())? {

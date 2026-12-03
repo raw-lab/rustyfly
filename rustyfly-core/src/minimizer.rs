@@ -116,11 +116,15 @@ pub fn sketch(seq: &[u8], k: usize, w: usize) -> Vec<Minimizer> {
             continue;
         }
         let pos = (i + 1 - k) as u32;
-        let (canon, strand) = if fwd <= rev { (fwd, true) } else { (rev, false) };
+        let (canon, strand) = if fwd <= rev {
+            (fwd, true)
+        } else {
+            (rev, false)
+        };
         let cand = (hash64(canon, mask), pos, strand);
-        let slot = buf_pos % w;
+        let slot = buf_pos;
         buf[slot] = cand;
-        buf_pos += 1;
+        buf_pos = if buf_pos + 1 == w { 0 } else { buf_pos + 1 };
         if min_slot == usize::MAX || slot == min_slot {
             // Minimum unknown or just evicted: rescan the window.
             let mut best = 0usize;
@@ -201,7 +205,11 @@ mod tests {
                 continue;
             }
             let pos = (i + 1 - k) as u32;
-            let (canon, strand) = if fwd <= rev { (fwd, true) } else { (rev, false) };
+            let (canon, strand) = if fwd <= rev {
+                (fwd, true)
+            } else {
+                (rev, false)
+            };
             let h = hash64(canon, mask);
             let slot = buf_pos % buf.len();
             buf[slot] = (h, pos, strand);
@@ -216,7 +224,11 @@ mod tests {
                 }
             }
             if best.1 as u64 != last_emit_pos {
-                out.push(Minimizer { hash: best.0, pos: best.1, strand: best.2 });
+                out.push(Minimizer {
+                    hash: best.0,
+                    pos: best.1,
+                    strand: best.2,
+                });
                 last_emit_pos = best.1 as u64;
             }
             buf_pos += 1;
@@ -245,7 +257,11 @@ mod tests {
                 })
                 .collect();
             for &(k, w) in &[(15usize, 5usize), (19, 15), (17, 8), (11, 1), (5, 3)] {
-                assert_eq!(sketch(&seq, k, w), sketch_reference(&seq, k, w), "k={k} w={w} trial={trial}");
+                assert_eq!(
+                    sketch(&seq, k, w),
+                    sketch_reference(&seq, k, w),
+                    "k={k} w={w} trial={trial}"
+                );
             }
         }
     }
