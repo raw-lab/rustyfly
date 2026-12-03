@@ -1,7 +1,8 @@
-//! # RustyFly core
+//! # RustyFly
 //!
-//! A 100% pure-Rust toolkit for **long-read metagenomic and metatranscriptomic
-//! assembly** and **strain-level phasing**. No C/C++ shell-outs, no `unsafe`.
+//! A 100% pure-Rust toolkit for **long-read assembly** — isolates, large
+//! eukaryotes, metagenomes, metatranscriptomes — and **strain-level phasing**.
+//! No C/C++ shell-outs, no `unsafe`.
 //!
 //! The pipeline mirrors the algorithmic structure of established long-read
 //! assemblers while implementing every stage natively in Rust:
@@ -14,11 +15,16 @@
 //! 4. [`align`]      – banded edit-distance / alignment for divergence refinement and consensus.
 //! 5. [`graph`]      – string/overlap graph, containment removal, transitive reduction, tip/bubble cleanup, unitigs, GFA.
 //!    [`bridge`]     – read bridging between contig ends (gap closing, circularization).
-//! 6. [`consensus`]  – pileup partial-order-style majority consensus polishing.
+//! 6. [`consensus`]  – pileup consensus polishing (quality-weighted, homopolymer-aware).
+//!    [`rescore`]    – uncertain windows re-decided by read edit distance.
 //! 7. [`repeat`]     – coverage-based multiplicity, repeat tagging, circularity detection.
 //! 8. [`meta`]       – metagenomic uneven-coverage and metatranscriptomic (RNA) handling.
 //! 9. [`phase`]      – SNP calling, read clustering and community detection for strain separation.
 //! 10. [`assembly`]  – top-level driver tying the stages together.
+//! 11. [`report`]    – self-contained `report.html` (genome statistics and figures from
+//!     `rustyomestats` with the default `report` feature).
+//!
+//! The `rustyfly` binary is a thin wrapper over [`cli`].
 //!
 //! Everything here is deterministic given a fixed thread count and input order.
 
@@ -28,6 +34,7 @@
 pub mod align;
 pub mod assembly;
 pub mod bridge;
+pub mod cli;
 pub mod config;
 pub mod consensus;
 pub mod graph;
@@ -38,6 +45,8 @@ pub mod overlap;
 pub mod phase;
 pub mod purge;
 pub mod repeat;
+pub mod report;
+pub mod rescore;
 pub mod seq;
 pub mod stats;
 pub mod store;
@@ -45,7 +54,7 @@ pub mod sys;
 
 use std::fmt;
 
-/// Semantic version of the core library (kept in sync with the CLI).
+/// Crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Unified error type for the whole crate.

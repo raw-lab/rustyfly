@@ -64,7 +64,7 @@ pub fn purge_duplicates(asm: &mut Assembly, p: &Params) -> usize {
                 if occ.len() > 16 {
                     continue;
                 }
-                for &(_, e) in occ {
+                for e in occ.iter() {
                     let o = (e >> 32) as usize;
                     if o == ci || lens[o] < l || (lens[o] == l && o > ci) {
                         continue;
@@ -489,7 +489,10 @@ pub fn finish_circular_molecules(asm: &mut Assembly) -> (usize, usize) {
             None => keep.push(x),
         }
     }
-    // Linear fragments of a kept circle (up to four turns long).
+    // Linear fragments of a kept circle (up to four turns long): made of its
+    // minimizers, or holding all of the circle and mostly made of it (a
+    // read-around copy several turns long whose turns, polished from a
+    // fraction of the reads, still differ in places).
     let lin: Vec<usize> = (0..asm.contigs.len())
         .filter(|&i| !asm.contigs[i].circular && asm.contigs[i].seq.len() <= 4 * MAX_TURN)
         .collect();
@@ -500,7 +503,11 @@ pub fn finish_circular_molecules(asm: &mut Assembly) -> (usize, usize) {
             let set = kset(&c.seq);
             keep.iter().copied().find_map(|y| {
                 let ly = asm.contigs[circ[y]].seq.len();
-                (c.seq.len() <= 4 * ly && shares(&set, &sets[y], 0.8))
+                let part = shares(&set, &sets[y], 0.8)
+                    || (c.seq.len() >= ly
+                        && shares(&sets[y], &set, 0.95)
+                        && shares(&set, &sets[y], 0.6));
+                (c.seq.len() <= 4 * ly && part)
                     .then(|| (i, y, c.coverage * c.seq.len() as f64 / ly as f64))
             })
         })
@@ -679,5 +686,50 @@ mod tests {
             .contigs
             .iter()
             .any(|c| !c.circular && c.seq.len() == 200_000));
+    }
+
+    /// A shallow read-around copy (2.3 turns, reverse strand) whose turns
+    /// still carry scattered errors joins the circle even though a fifth of
+    /// its minimizers are its own; an unrelated contig of the same length
+    /// does not.
+    #[test]
+    fn noisy_read_around_copy_joins_the_circle() {
+        let m = rand_seq(16_500, 61);
+        let mut circle = contig("mito", m.clone());
+        circle.circular = true;
+        circle.coverage = 480.0;
+        let mut copy: Vec<u8> = [m.clone(), m.clone()].concat();
+        copy.extend_from_slice(&m[..5_000]);
+        for i in (37..copy.len()).step_by(70) {
+            copy[i] = if copy[i] == b'A' { b'C' } else { b'A' };
+        }
+        let copy = crate::seq::revcomp(&copy);
+        let kset = |s: &[u8]| -> std::collections::HashSet<u64> {
+            sketch(s, 15, 10).into_iter().map(|x| x.hash).collect()
+        };
+        let (sc, sm) = (kset(&copy), kset(&m));
+        let fwd = sc.iter().filter(|h| sm.contains(h)).count() as f64 / sc.len() as f64;
+        let back = sm.iter().filter(|h| sc.contains(h)).count() as f64 / sm.len() as f64;
+        assert!((0.6..0.8).contains(&fwd) && back >= 0.95, "{fwd} {back}");
+        let mut frag = contig("copy", copy);
+        frag.coverage = 43.0;
+        let mut other = contig("other", rand_seq(38_000, 62));
+        other.coverage = 40.0;
+        let mut bulk = contig("bulk", rand_seq(300_000, 63));
+        bulk.coverage = 29.0;
+        let mut asm = Assembly {
+            contigs: vec![bulk, circle, frag, other],
+            links: Vec::new(),
+            alt: Vec::new(),
+        };
+        let (_, merged) = finish_circular_molecules(&mut asm);
+        assert_eq!(merged, 1);
+        // Contigs are renumbered: the bulk contig, the circle, the other.
+        let kept: Vec<(usize, bool)> = asm
+            .contigs
+            .iter()
+            .map(|c| (c.seq.len(), c.circular))
+            .collect();
+        assert_eq!(kept, [(300_000, false), (16_500, true), (38_000, false)]);
     }
 }

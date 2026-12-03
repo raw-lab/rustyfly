@@ -27,7 +27,7 @@
 //!    a metatranscriptome, organelles) without touching ordinary coverage.
 
 use crate::config::Params;
-use crate::index::{Hist, Keep, MinIndex, BUILD_BYTES_PER_ENTRY};
+use crate::index::{Hist, Keep, MinIndex, Postings, BUILD_BYTES_PER_ENTRY, BUILD_BYTES_PER_PACKED};
 use crate::minimizer::{sketch, Minimizer};
 use crate::store::ReadStore;
 use rayon::prelude::*;
@@ -171,8 +171,13 @@ fn cutoffs(h: &Hist, p: &Params) -> (usize, usize, usize) {
 }
 
 /// Peak bytes of the overlap index per read base (all minimizers inserted).
-fn index_bytes_per_base(w: usize) -> f64 {
-    2.0 / (w as f64 + 1.0) * BUILD_BYTES_PER_ENTRY as f64
+fn index_bytes_per_base(w: usize, packed: bool) -> f64 {
+    let per = if packed {
+        BUILD_BYTES_PER_PACKED
+    } else {
+        BUILD_BYTES_PER_ENTRY
+    };
+    2.0 / (w as f64 + 1.0) * per as f64
 }
 
 /// Detect all pairwise overlaps passing the configured filters, plus internal
@@ -218,7 +223,14 @@ fn compute_overlaps_full(
     let elig_bases: u64 = elig.iter().map(|&i| lens[i as usize] as u64).sum();
 
     // Batch plan.
-    let per_base = index_bytes_per_base(w);
+    let max_len = elig
+        .iter()
+        .map(|&i| lens[i as usize] as u64)
+        .max()
+        .unwrap_or(0);
+    let bounds = Some((lens.len() as u64, max_len));
+    let packed = crate::index::packs(k, lens.len() as u64, max_len);
+    let per_base = index_bytes_per_base(w, packed);
     let max_batch = if p.batch_bases > 0 {
         p.batch_bases
     } else {
@@ -272,9 +284,10 @@ fn compute_overlaps_full(
             batch_bases,
             1u64 << (64 - shift)
         ));
-        let sample = MinIndex::build(
+        let sample = MinIndex::build_bounded(
             elig.len(),
             hash_bits,
+            Some((0, 0)),
             |i| lens[elig[i] as usize] as usize,
             |i, out| {
                 let seq = store.seq(elig[i] as usize);
@@ -312,9 +325,10 @@ fn compute_overlaps_full(
             / elig_bases as f64)
             .min(1.0);
         let mut soft_b = 0usize;
-        let idx = MinIndex::build(
+        let idx = MinIndex::build_bounded(
             be - bs,
             hash_bits,
+            bounds,
             |i| lens[elig[bs + i] as usize] as usize,
             |i, out| emit_read(elig[bs + i], out),
             |h| match global {
@@ -372,7 +386,7 @@ fn compute_overlaps_full(
             t_hi,
             cap,
         };
-        const QCHUNK: usize = 1 << 15;
+        const QCHUNK: usize = 1 << 12;
         let n_q = be; // elig[0..be]
         let mut s = 0usize;
         while s < n_q {
@@ -521,7 +535,7 @@ impl QueryCtx<'_> {
         // Per minimizer: postings with t >= min_t, occurrence, and class:
         // 0 = absent (sequencing error; counts for divergence), 1 = ordinary,
         // 2 = frequent (rescue only), 3 = filtered repeat (ignored).
-        let mut posts: Vec<&[(u64, u64)]> = Vec::with_capacity(sk.len());
+        let mut posts: Vec<Postings> = Vec::with_capacity(sk.len());
         let mut occ: Vec<u32> = Vec::with_capacity(sk.len());
         let mut class: Vec<u8> = Vec::with_capacity(sk.len());
         for m in &sk {
@@ -529,12 +543,11 @@ impl QueryCtx<'_> {
             occ.push(all.len().min(u32::MAX as usize) as u32);
             if all.is_empty() {
                 class.push(if self.idx.is_repetitive(m.hash) { 3 } else { 0 });
-                posts.push(&[]);
+                posts.push(Postings::EMPTY);
                 continue;
             }
             class.push(if all.len() <= self.soft { 1 } else { 2 });
-            let a = all.partition_point(|x| ((x.1 >> 32) as u32) < min_t);
-            posts.push(&all[a..]);
+            posts.push(all.from_id(min_t));
         }
         // Rescue: in each window without an ordinary minimizer, use the least
         // frequent frequent one. A read whose minimizers are frequent because
@@ -563,7 +576,7 @@ impl QueryCtx<'_> {
             while w1 < sk.len() && sk[w1].pos < wend {
                 match class[w1] {
                     1 => has_ord = true,
-                    2 if best.map_or(true, |b| occ[w1] < occ[b]) => {
+                    2 if best.is_none_or(|b| occ[w1] < occ[b]) => {
                         best = Some(w1);
                     }
                     _ => {}
@@ -582,7 +595,7 @@ impl QueryCtx<'_> {
             if class[i] != 1 {
                 continue;
             }
-            for &(_, post) in posts[i] {
+            for post in posts[i].iter() {
                 let t = (post >> 32) as u32;
                 let tpos = ((post >> 1) & 0x7fff_ffff) as u32;
                 let tstrand = post & 1 == 1;

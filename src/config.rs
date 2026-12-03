@@ -99,6 +99,14 @@ pub struct Params {
     pub polish_group_bases: u64,
     /// Vote on run-length-encoded reads (homopolymer-aware consensus).
     pub polish_rle: bool,
+    /// Shortest draft homopolymer run decided as a whole by the run-length
+    /// model (shorter runs column by column).
+    pub polish_run_min: u16,
+    /// From the third polishing round on, re-vote only around the previous
+    /// round's edits, along the reads' tracks.
+    pub polish_targeted: bool,
+    /// Re-decide uncertain consensus windows by read edit distance.
+    pub polish_rescore: bool,
     /// Calibrate `max_divergence` from the data (off when the user sets it):
     /// overlaps are found up to `max_divergence_ceiling`, and the final
     /// threshold follows the observed divergence of true overlaps, never
@@ -117,7 +125,10 @@ impl Params {
             k: 15,
             w: 5,
             polish_k: 15,
-            polish_w: 5,
+            // Placement window for polishing: w = 8 is as accurate as 5 and
+            // ~20% faster per round (E. coli R10: 0 errors either way;
+            // R9: 2,480 vs 2,519 errors; metagenome: same calls).
+            polish_w: 8,
             max_minimizer_occ: 200,
             min_anchors: 4,
             max_jump: 3000,
@@ -140,6 +151,9 @@ impl Params {
             max_overlaps_per_read: 0,
             polish_group_bases: 0,
             polish_rle: true,
+            polish_run_min: 3,
+            polish_targeted: true,
+            polish_rescore: std::env::var_os("RUSTYFLY_NO_RESCORE").is_none(),
             auto_divergence: true,
             max_divergence_ceiling: 0.35,
         };
@@ -150,12 +164,25 @@ impl Params {
             ReadType::NanoRaw | ReadType::PacbioRaw => {
                 p.max_divergence = 0.30;
                 p.polish_iters = 4;
+                // A raw read's own sequence over a window carries several
+                // errors: read-derived candidates are no better than the votes.
+                p.polish_rescore = false;
+                // At 10-15% error even single bases are better called by
+                // their run-length votes (E. coli R9 30x: 2,519 errors vs
+                // 4,200; CLR 30x: 5,688 vs 12,032). Accurate reads keep 1-
+                // and 2-base runs column-called, which is what holds at low
+                // depth (3-6x metagenome members: ~9% fewer errors).
+                p.polish_run_min = 1;
+                // Targeted rounds cost CLR accuracy (E. coli 30x: 5,579 vs
+                // 5,251 errors without them); R9 reads lose less (2,519 vs
+                // 2,478 at polish_w 5) and keep them for speed.
+                p.polish_targeted = rt != ReadType::PacbioRaw;
             }
             ReadType::NanoCorr | ReadType::NanoHq | ReadType::PacbioCorr => {
                 p.k = 17;
                 p.w = 10;
                 p.polish_k = 15;
-                p.polish_w = 5;
+                p.polish_w = 8;
                 p.max_overhang = 500;
                 p.diag_eps = 200;
                 p.max_divergence = if rt == ReadType::PacbioCorr {

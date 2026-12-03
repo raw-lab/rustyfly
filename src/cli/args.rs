@@ -1,8 +1,8 @@
 //! Hand-rolled command-line parsing (no external arg crate) plus the detailed
 //! help text with worked nanopore and pacbio examples.
 
-use crate::banner::{BANNER, TAGLINE};
-use rustyfly_core::config::{Params, ReadType};
+use super::banner::{BANNER, TAGLINE};
+use crate::config::{Params, ReadType};
 
 /// Which subcommand the user invoked.
 pub enum Command {
@@ -28,6 +28,8 @@ pub struct RunArgs {
     pub params: Params,
     /// Minor-allele frequency threshold for phasing.
     pub min_allele_freq: f32,
+    /// Write `report.html` and `stats/` (default on).
+    pub report: bool,
 }
 
 /// Parse a genome-size string like `5m`, `2.6g`, `120k`, or a bare integer.
@@ -105,6 +107,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     let mut max_mem: Option<u64> = None;
     let mut batch: Option<u64> = None;
     let mut max_ovl: Option<usize> = None;
+    let mut report = true;
 
     let mut i = 0usize;
     while i < rest.len() {
@@ -238,6 +241,10 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                 keep_haps = true;
                 i += 1;
             }
+            "--no-report" => {
+                report = false;
+                i += 1;
+            }
             "-h" | "--help" => return Ok(Command::Help),
             "-V" | "--version" => return Ok(Command::Version),
             other => return Err(format!("unknown argument: {other}")),
@@ -307,6 +314,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         out_dir,
         params,
         min_allele_freq: min_af,
+        report,
     });
     if phasing {
         Ok(Command::Phase(run))
@@ -356,6 +364,11 @@ OUTPUT:
                              assembly.fasta        final contigs
                              assembly_graph.gfa    graph in GFA v1
                              assembly_info.txt     per-contig depth/length table
+                             report.html           run report: statistics, figures,
+                                                   contig table (one shareable file)
+                             stats/                genome statistics tables (CSV)
+                                                   and figures (PNG)
+                             haplotigs.fasta       duplicated haplotypes (if any)
                              strains.fasta         (phase mode only)
 
 COMMON OPTIONS:
@@ -372,6 +385,7 @@ COMMON OPTIONS:
       --rna,
       --metatranscriptome  Metatranscriptomic mode (keep isoforms & short tx).
       --keep-haplotypes    Do not collapse divergent bubbles.
+      --no-report          Skip report.html and stats/.
       --max-mem SIZE       Memory ceiling (e.g. 64g); default: available RAM or
                            the job/cgroup limit. Index batches and polishing
                            groups are sized to fit.
@@ -420,9 +434,5 @@ CITATION:
 
 /// Print the version line.
 pub fn print_version() {
-    println!(
-        "rustyfly {} (rustyfly-core {})",
-        env!("CARGO_PKG_VERSION"),
-        rustyfly_core::VERSION
-    );
+    println!("rustyfly {}", crate::VERSION);
 }

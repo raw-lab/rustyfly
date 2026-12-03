@@ -110,7 +110,7 @@ fn end_hits(read: &[u8], idx: &MinIndex, ends: &Ends, k: usize, w: usize, eps: i
         if occ.len() != 1 {
             continue;
         }
-        let e = occ[0].1;
+        let e = occ.at(0);
         let c = (e >> 32) as usize;
         if !ends.linear[c] {
             continue;
@@ -663,7 +663,7 @@ fn best_end_overlap(
         } else {
             (elen - m.pos as usize - k) as u64
         };
-        for &(_, v) in occ {
+        for v in occ.iter() {
             let o = (v >> 32) as usize;
             let po = (v >> 1) & 0x7fff_ffff;
             if o == c && po == self_pos {
@@ -741,7 +741,11 @@ fn best_end_overlap(
         // at the chained offset. Copies of a repeat family differ by 1% or
         // more; allelic sequence by a few tenths of a percent.
         let o = (pend / 2) as usize;
-        let ysk = sketch(&inward_region(&asm.contigs[o].seq, pend % 2 == 0), k, w);
+        let ysk = sketch(
+            &inward_region(&asm.contigs[o].seq, pend.is_multiple_of(2)),
+            k,
+            w,
+        );
         let (ident, colinear) = overlap_identity(&sk, &ysk, &ch);
         if ident < 0.85 || colinear < 0.8 {
             continue;
@@ -830,7 +834,11 @@ pub fn join_overlapping_ends(asm: &mut Assembly, p: &Params) -> usize {
                 format!(
                     "{}{}",
                     asm.contigs[x / 2].name,
-                    if x % 2 == 0 { "/head" } else { "/tail" }
+                    if x.is_multiple_of(2) {
+                        "/head"
+                    } else {
+                        "/tail"
+                    }
                 )
             };
             eprintln!(

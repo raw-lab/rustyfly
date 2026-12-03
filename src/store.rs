@@ -117,6 +117,17 @@ impl ReadStore {
     /// Load every read from one or more FASTA/FASTQ(.gz)/BAM files.
     pub fn load<P: AsRef<Path>>(paths: &[P], filter: ReadFilter) -> Result<(Self, LoadStats)> {
         let mut st = ReadStore::new();
+        // Start the growing arrays above the allocator's largest mmap
+        // threshold (32 MiB): they are then mapped from the first byte and
+        // grown in place, instead of being copied out of the heap at each
+        // doubling and leaving the old copies behind as unreturnable
+        // fragments. Untouched capacity costs no memory.
+        const MAPPED: usize = 33 << 20;
+        st.names.reserve(MAPPED);
+        st.bases.reserve(MAPPED);
+        st.quals.reserve(MAPPED);
+        st.base_off.reserve(MAPPED / 8);
+        st.name_off.reserve(MAPPED / 8);
         let mut stats = LoadStats::default();
         for path in paths {
             let path = path.as_ref();

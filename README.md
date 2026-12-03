@@ -13,13 +13,14 @@
 
 **A pure-Rust long-read assembler for isolates, metagenomes & metatranscriptomes, with strain phasing**
 
-[![Rust](https://img.shields.io/badge/rust-1.75%2B-orange?logo=rust)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/rust-1.88%2B-orange?logo=rust)](https://www.rust-lang.org)
 [![Build](https://img.shields.io/badge/build-passing-brightgreen)](#-build--install)
 [![Unsafe](https://img.shields.io/badge/unsafe-forbidden-success)](https://doc.rust-lang.org/nomicon/)
 [![License](https://img.shields.io/badge/license-CC--BY--NC--4.0-blue)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-linux%20%7C%20macOS%20%7C%20WSL-lightgrey)](#-build--install)
 [![Reads](https://img.shields.io/badge/reads-ONT%20%7C%20PacBio%20HiFi%2FCLR-9cf)](#-usage)
 [![Input](https://img.shields.io/badge/input-FASTA%20%7C%20FASTQ%20%7C%20BAM-informational)](#-usage)
+[![Report](https://img.shields.io/badge/report-HTML%20%2B%20rustyomestats-ff69b4)](#-outputs)
 
 </div>
 
@@ -36,18 +37,27 @@ and [Strainy](https://github.com/katenester/Strainy) (strain phasing). It target
 Every step — minimizer sketching, overlap chaining, chimera detection, string-graph layout,
 read bridging, quality-aware consensus polishing and SNP-based strain phasing — is
 implemented natively in Rust. There are **no shell-outs**, **no Python**, **no C/C++**, and
-**no `unsafe`** in the core. The result is a single static, `cargo install`-able binary that
-reads PacBio **unaligned BAM** directly.
+**no `unsafe`** in RustyFly's own code. The result is a single `cargo install`-able crate
+(library + `rustyfly` binary) that reads PacBio **unaligned BAM** directly and ends every run
+with a self-contained **HTML report** of genome statistics and figures computed with
+[rustyomestats](https://crates.io/crates/rustyomestats).
 
-RustyFly 1.2 removes the 32-bit and stack limits that crashed 1.1 on 32 Gb and 104 Gb read
+RustyFly 1.3 polishes in a fraction of 1.2's time and memory and more accurately: nanopore
+R10 *E. coli* with **0 errors** (Flye: 1) as fast as 1.1, HiFi 15× with 0, a diploid
+eukaryote at **2.6 % fewer errors per kb than Flye in 30 % less memory**
+by default, and a metagenome in **27 % less memory than Flye** with its 3–6× members more
+accurate than in any earlier version. See [What changed in 1.3](#-what-changed-in-13) and
+[Benchmark](#-benchmark).
+
+RustyFly 1.2 removed the 32-bit and stack limits that crashed 1.1 on 32 Gb and 104 Gb read
 sets and keeps every memory-heavy stage within `--max-mem` (packed reads, batched indexes,
 grouped polishing), from a single bacterium to **large eukaryotic genomes**; assembles
 **diploid, repeat-rich genomes** to chromosome-scale contigs
 (haplotype bubbles popped instead of broken, haplotigs purged, overlapping contig ends joined
 only where the sequence is unique and the same locus); and handles **raw and accurate reads of
 both platforms**, uneven-coverage **metagenomes** (plasmids, phages and organelles at hundreds
-of times the depth of their hosts) and **metatranscriptomes**. See
-[What changed in 1.2](#-what-changed-in-12) and [Benchmark](#-benchmark).
+of times the depth of their hosts) and **metatranscriptomes** (see
+[What changed in 1.2](#-what-changed-in-12)).
 
 ```mermaid
 flowchart LR
@@ -58,12 +68,15 @@ flowchart LR
     D --> E[String graph<br/>containment, transitive reduction,<br/>false-overlap pruning, tips, bubbles]
     E --> F[Unitig layout<br/>anchor-exact splicing<br/>circular closure]
     F --> G[Read bridging<br/>unique, uncontested placements]
-    G --> H[Consensus polish<br/>contig groups, homopolymer-run model,<br/>quality-weighted votes, contig-end votes]
-    H --> P[Haplotig purge<br/>isolate mode]
+    G --> H[Consensus polish<br/>contig groups, homopolymer-run model,<br/>quality-weighted votes, contig-end votes,<br/>targeted rounds along read tracks]
+    H --> S[Re-scoring of uncertain windows<br/>summed edit distance to the reads]
+    S --> P[Haplotig purge<br/>isolate mode]
     P --> O[End-overlap joining<br/>unique, same-locus overlaps;<br/>read-around circles finished]
     O --> I{Mode}
     I -->|assemble| J[assembly.fasta<br/>assembly_graph.gfa<br/>assembly_info.txt]
     I -->|phase| K[SNP calling +<br/>read clustering] --> L[strains.fasta]
+    J --> W[report.html + stats/<br/>rustyomestats statistics & figures]
+    L --> W
 ```
 
 ---
@@ -95,10 +108,22 @@ flowchart LR
   forks left by structural variants and satellite / rDNA arrays both contigs end inside.
 - 🎯 **Quality-aware, homopolymer-aware consensus** — every read (contained reads included) is
   placed on the draft, aligned between exact anchors, indels left-normalized, votes weighted by
-  base quality; each homopolymer run gets the length most likely under a length-error model
-  learned from the data in every round, and an insertion reported at shifted columns by noisy
-  reads is pooled; reads spanning the origin of circular contigs are used, and a read that runs
-  off the end of a linear contig also votes on that end, so contig termini are polished too.
+  base quality; each homopolymer run (of ≥ 3 bases for accurate reads, any length for raw
+  reads) gets the length most likely under a length-error model learned from the data in
+  every round, and an insertion reported at shifted columns by noisy reads is pooled; reads
+  spanning the origin of circular contigs are used, and a read that runs off the end of a
+  linear contig also votes on that end, so contig termini are polished too. Later rounds
+  re-vote only around the previous round's edits, following each read's recorded track
+  instead of placing it again.
+- 🔎 **Re-scoring of uncertain windows** — where the votes were split or the last round
+  changed something, the reads' own sequences over the window are the candidates, and the one
+  with the smallest summed edit distance to every read spanning it wins (long homopolymers:
+  the run-length model's most likely length).
+- 📊 **HTML run report** — `report.html`, one shareable file: run summary, assembly statistics
+  (N/L 25–90, GC/AT/N) and figures (length and GC distributions, GC vs length, 6-frame codon
+  usage) from [rustyomestats](https://crates.io/crates/rustyomestats), a cumulative-length
+  curve, a GC × depth map of the contigs (each genome of a metagenome its own cloud) and a
+  contig table; the tables and PNGs are also kept in `stats/`.
 - 🧹 **Haplotig purging** (isolate mode) — half-depth duplicate contigs of the other haplotype
   go to `haplotigs.fasta`; circular elements read through more than once (linear contigs
   several turns long, or several copies) are cut to one exact turn and merged.
@@ -114,11 +139,13 @@ flowchart LR
   differ consistently are written to `strains.fasta` as strains, each with its own consensus
   over the span it covers; clonal contigs, whose SNP calls are read errors, stay whole. Work
   grows with contig length × depth.
-- 🩺 **`doctor` subcommand** — eight self-checks (toolchain, temp I/O, gzip, thread pool, sketching,
-  alignment, end-to-end assembly, strain separation) that prove the install actually runs.
-- 📊 **Progress log with time, current and peak memory per stage and per polishing round**.
-- 🛡️ **`#![forbid(unsafe_code)]`** on the core. Reproducible: pinned dependencies (only `flate2`
-  and `rayon`), deterministic output, MSRV **rustc 1.75**.
+- 🩺 **`doctor` subcommand** — nine self-checks (toolchain, temp I/O, gzip, thread pool, sketching,
+  alignment, end-to-end assembly, strain separation, HTML report) that prove the install
+  actually runs.
+- ⏱️ **Progress log with time, current and peak memory per stage and per polishing round**.
+- 🛡️ **`#![forbid(unsafe_code)]`** on the whole crate. Reproducible: pinned dependencies
+  (`flate2`, `rayon`, and `rustyomestats` for the report), deterministic output, MSRV
+  **rustc 1.88**.
 
 ---
 
@@ -141,11 +168,16 @@ overridden on the command line.
 
 ## 🛠️ Build & install
 
-RustyFly builds with the **stock `apt` Rust toolchain (rustc ≥ 1.75)** — no `rustup` required.
+RustyFly is one crate (library + `rustyfly` binary) and needs **rustc ≥ 1.88** (the
+`rustyomestats` statistics crate behind the HTML report requires it). The report's figures are
+drawn with `plotters`, which links the system font libraries.
 
 ```bash
-# Debian / Ubuntu
-sudo apt install -y cargo rustc
+# Rust 1.88+ (distribution packages are often older; rustup gets the current stable)
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+
+# Debian / Ubuntu: font libraries for the report figures
+sudo apt install -y pkg-config libfontconfig1-dev libfreetype-dev
 
 # Build (optimized)
 cargo build --release
@@ -154,10 +186,17 @@ cargo build --release
 ./target/release/rustyfly --help
 
 # Or install into ~/.cargo/bin
-cargo install --path rustyfly-cli
+cargo install --path .
+
+# Without the HTML report statistics (dependencies: flate2 + rayon only; no font libraries;
+# report.html is still written, without the rustyomestats statistics and figures)
+cargo build --release --no-default-features
 ```
 
-Confirm the toolchain and pipeline are healthy:
+The first build with the report compiles `rustyomestats` and its dependencies (polars,
+plotters, bio): 7–10 minutes on 2 cores, once. Later builds take one to two minutes.
+
+Confirm the toolchain and pipeline are healthy (nine checks, the last one renders a report):
 
 ```bash
 rustyfly doctor
@@ -220,6 +259,7 @@ rustyfly doctor
 | `--meta` | Metagenomic mode (uneven coverage) |
 | `--rna`, `--metatranscriptome` | Metatranscriptomic mode (keep isoforms) |
 | `--keep-haplotypes` | Do not collapse divergent bubbles |
+| `--no-report` | Do not write `report.html` and `stats/` |
 | `-a, --min-allele-freq F` | Minor-allele freq for phasing SNPs (default 0.20) |
 
 Inputs may be **FASTA or FASTQ** (plain or **gzip/bgzip**) or **unaligned BAM**, auto-detected.
@@ -236,6 +276,10 @@ FASTQ / BAM base qualities are used by the polisher; FASTA input is polished wit
 | `assembly_info.txt` | Per-contig table: `length`, `coverage`, `circular`, `repeat`, `mult`, `graph_path` |
 | `haplotigs.fasta` | *(isolate mode, if any)* duplicated other-haplotype contigs moved out of the primary assembly |
 | `strains.fasta` | *(phase mode)* every contig, either unchanged or as its strains: each strain's consensus over the span it covers (`span=` on the parent contig), with read and SNP counts |
+| `report.html` | Self-contained run report (open in any browser, share as one file): run summary (inputs, read type, reads, wall time, peak memory), assembly statistics, figures, contig table (the 2,000 longest), outputs |
+| `stats/` | [rustyomestats](https://crates.io/crates/rustyomestats) tables (`summary_stats.csv`, `per_sequence.csv`, `length_intervals.csv`, `codon_absolute*.csv`) and figures (`plot_*.png`) used in the report. 6-frame codon usage is skipped above 2,000 contigs (its table has 384 rows per contig) |
+
+The report adds well under a second to a bacterial assembly and a few seconds to a 30 Mb one.
 
 Setting `RUSTYFLY_DEBUG=<dir>` additionally writes the read-level string graph after every
 simplification stage and the read path of every unitig, and logs every contig-join decision.
@@ -247,36 +291,131 @@ re-run without recomputing overlaps; delete the file when changing overlap param
 
 ## 🏗️ Architecture
 
-A two-crate Cargo workspace:
+One crate: the library holds every algorithm, the binary is a thin `main` over `cli`.
 
 ```
 rustyfly/
-├── rustyfly-core/        # library — all algorithms, #![forbid(unsafe_code)]
-│   └── src/
-│       ├── seq.rs          # FASTA/FASTQ(.gz) + BAM (parallel BGZF) readers, rq filter, revcomp
-│       ├── store.rs        # packed 2-bit read store, pipelined loaders
-│       ├── minimizer.rs    # canonical (k,w) minimizers, O(n) window minimum, hash map type
-│       ├── index.rs        # bucketed minimizer index (u64 offsets, no whole-array sort)
-│       ├── overlap.rs      # batched all-vs-all overlaps, DP chaining, rescue, chimera detection
-│       ├── align.rs        # banded global alignment
-│       ├── graph.rs        # string graph, simplification, anchor-exact unitig layout, GFA
-│       ├── bridge.rs       # contig-end joins: read bridging, sequence end overlaps, circularization
-│       ├── consensus.rs    # read placement, run-length-aware pileup polishing, contig groups
-│       ├── purge.rs        # haplotig purging, transcript-copy collapse
-│       ├── phase.rs        # SNP calling + union-find strain clustering
-│       ├── repeat.rs       # coverage baseline, multiplicity, repeat flags
-│       ├── meta.rs         # coverage-based finishing (meta / rna / isolate)
-│       ├── config.rs       # per-read-type parameter presets
-│       ├── sys.rs          # memory limits (RAM, cgroup v1/v2), RSS
-│       ├── stats.rs        # N50, assembly_info, fasta writers
-│       └── assembly.rs     # end-to-end pipeline driver
-└── rustyfly-cli/         # binary `rustyfly`
-    └── src/
-        ├── main.rs         # dispatch, streamed I/O, per-stage time + RSS log
-        ├── cli.rs          # hand-rolled argument parser
-        ├── banner.rs       # ASCII banner
-        └── doctor.rs       # 8-point environment & pipeline self-check
+├── Cargo.toml              # [lib] rustyfly + [[bin]] rustyfly; feature `report` (default)
+└── src/
+    ├── lib.rs              # #![forbid(unsafe_code)], module map, thread pool
+    ├── main.rs             # calls cli::main()
+    ├── cli/
+    │   ├── mod.rs          # run driver: streamed outputs, per-stage time + RSS log, report
+    │   ├── args.rs         # hand-rolled argument parser and help text
+    │   ├── banner.rs       # ASCII banner
+    │   └── doctor.rs       # 9-point environment & pipeline self-check
+    ├── seq.rs              # FASTA/FASTQ(.gz) + BAM (parallel BGZF) readers, rq filter, revcomp
+    ├── store.rs            # packed 2-bit read store, pipelined loaders
+    ├── minimizer.rs        # canonical (k,w) minimizers, O(n) window minimum
+    ├── index.rs            # bucketed minimizer index: one array per batch, u64 offsets, no global sort
+    ├── overlap.rs          # batched all-vs-all overlaps, DP chaining, rescue, chimera detection
+    ├── align.rs            # banded global alignment
+    ├── graph.rs            # string graph, simplification, anchor-exact unitig layout, GFA
+    ├── bridge.rs           # contig-end joins: read bridging, sequence end overlaps, circularization
+    ├── consensus.rs        # read placement and tracks, run-length-aware pileup polishing, contig groups
+    ├── rescore.rs          # re-scoring of uncertain windows against the reads
+    ├── purge.rs            # haplotig purging, transcript-copy collapse
+    ├── phase.rs            # SNP calling + strain clustering
+    ├── repeat.rs           # coverage baseline, multiplicity, repeat flags
+    ├── meta.rs             # coverage-based finishing (meta / rna / isolate)
+    ├── config.rs           # per-read-type parameter presets
+    ├── sys.rs              # memory limits (RAM, cgroup v1/v2), RSS
+    ├── stats.rs            # N50, assembly_info, fasta writers
+    ├── report.rs           # report.html: rustyomestats statistics + figures, SVG plots
+    └── assembly.rs         # end-to-end pipeline driver
 ```
+
+The library can be used directly (`rustyfly::assembly::assemble`,
+`rustyfly::store::ReadStore`, `rustyfly::report::write_report`, …).
+
+---
+
+## 🔧 What changed in 1.3
+
+### One crate, and an HTML report
+
+- The two-crate workspace (`rustyfly-core` + `rustyfly-cli`) is now **one crate**: the library
+  `rustyfly` and the `rustyfly` binary, whose command line lives in `src/cli/`. Build and
+  install with `cargo build --release` / `cargo install --path .`.
+- Every run ends with **`report.html`**, a single self-contained page (figures embedded): run
+  summary (command, inputs, read type, reads and bases, wall time, peak memory), assembly
+  statistics and figures computed with [rustyomestats](https://crates.io/crates/rustyomestats)
+  (N/L 25–90, GC/AT/N content, length and GC distributions, GC against length, 6-frame codon
+  usage overall and per frame), a cumulative-length curve with the N50/N90 levels, a GC × depth
+  map of the contigs (hover for name, length, depth, GC; circular contigs in orange) and a
+  contig table. rustyomestats' CSV tables and PNGs stay in `stats/`. `--no-report` skips it;
+  `--no-default-features` builds without rustyomestats (the report then has RustyFly's own
+  statistics and plots only). `rustyfly doctor` renders one as its ninth check.
+
+### Accuracy
+
+- **Run-length calls only where they help.** 1.2 decided every homopolymer run, single bases
+  included, from its run-length votes. With accurate reads (R10/Q20, HiFi, corrected) at low
+  depth that gives up per-column indel evidence for length votes, and loses: runs of 1–2 bases
+  are now called column by column and runs of ≥ 3 by the run-length model. Raw reads keep
+  run-length calls for every run — at 10–15 % error they win clearly (*E. coli* R9 30×: 2,519
+  errors against 4,200 with column calls; CLR: 5,688 against 12,032).
+- **Re-scoring of uncertain windows** (`rescore.rs`): after the last round, every window whose
+  votes were split, or that the last round changed, is decided the way a read aligner would:
+  the reads' own sequences over the window (and the draft) are the candidates, and the one with
+  the smallest summed edit distance to all reads spanning the window wins; long homopolymers
+  take the run-length model's most likely length instead of the median read length (reads
+  under-call long runs). Off for raw reads, whose window sequences carry several errors each.
+- Results: R10 *E. coli* 4 → **0 errors** (Flye: 1); HiFi 15× 1 → **0**; the diploid
+  eukaryote 1.619 → **1.562 errors per kb** (Flye: 1.603); the 3–6× metagenome members
+  77.1 / 262.3 / 366.2 → **67.0 / 233.4 / 330.8** errors per 100 kb (1.1: 74.8 / 241.7 / 336.4;
+  Flye: 118.5 / 394.5 / 510.6).
+
+### Speed
+
+- **Targeted rounds that follow read tracks.** From the third round on, only the neighbourhood
+  (± 60 bp) of the previous round's edits can still change, so only it is re-voted (when it is
+  under half of the contigs; otherwise the round is a full one). Placing
+  the reads again (sketching, index lookups, chaining) would cost as much as a full round, so
+  each full round records every read's **track** — its anchors about every 100 contig bases —
+  and carries it through each round's column map. A targeted round aligns a read only between
+  the track anchors around open regions, after checking that they are still exact k-mer
+  matches; the re-scoring cuts reads the same way, at runs of 12 exact matches of a local
+  alignment. A track costs 8 bytes per kept anchor. PacBio CLR keeps full rounds (targeting cost
+  it 6 % more errors: 5,579 vs 5,251).
+- Polishing places reads with minimizer window 8 instead of 5 for every non-HiFi read type
+  (as HiFi already did): as accurate (R10: 0 errors either way; R9: 2,480 vs 2,519 errors;
+  metagenome members within 0.1 %), 11–17 % less time per round.
+- R10 *E. coli*, all polishing: 44.7 s (1.2, four full rounds) → 19.1 s (two full rounds
+  9.1 + 7.5 s, targeted 1.7 + 0.2 s, re-scoring 0.6 s). Whole runs, same session: R10 1:00.4 →
+  **32.9 s** (1.1: 33.6 s), raw R9 2:09.9 → **1:32.1** (1.1: 1:04.9), CLR 2:24.1 → **1:46.1**,
+  metagenome 5:07.8 → **4:19.8** (1.1: 3:35.1); against 1.2's November runs, metatranscriptome
+  2:48.4 → **2:20.1**, eukaryote 10:50.7 → **8:33.3**.
+
+### Memory
+
+| Structure | 1.2 | 1.3 |
+|-----------|-----|-----|
+| Insertion evidence (polishing) | hash map of per-column vectors, ~200 B per column with insertions | flat arrays sorted by column, ~16 B per column and per inserted string, merged once per read chunk |
+| Run-length votes | 16 B for every run | only for runs of ≥ 2 bases (all runs for raw reads), rank-indexed |
+| Run-length encoding of drafts | grown by doubling (up to 2× its size) | sized exactly |
+| Overlap index | one vector per sort part; parts freed back to the allocator stayed there (460 of 589 MB on the metagenome never returned to the system) | one array per batch, sorted and compacted in place and returned whole; 8–16 postings per bucket (table 134 → 34 MB) |
+| Read store | grown from empty, copies stranded in the heap | starts above the allocator's mapping threshold, grows in place |
+| Overlap query results | gathered for 32,768 reads at a time | 4,096 |
+| Column maps between rounds | kept through the next round | released once the next round's regions are known |
+
+Peak memory, same data: metagenome 1,975 → **1,151 MB** (Flye: 1,576), eukaryote with the
+default limit 3,460 → **2,072 MB** (Flye: 2,958), R10 677 → **442 MB**, raw R9 1,760 →
+**842 MB**, CLR 2,095 → **960 MB**, metatranscriptome 2,063 → **1,088 MB**, HiFi 466 →
+**354 MB**. Polishing groups are now planned at 60 bytes per contig base (1.2: 100; measured
+21–36), so `--max-mem` runs need fewer groups.
+
+### Where 1.3 is not ahead
+
+- **Speed against 1.1** on raw R9 reads (1:32.1 vs 1:04.9) and on the metagenome (4:19.8 vs
+  3:35.1). 1.1's raw-read assembly has four contigs, 2.6 % of the genome missing and four times
+  the errors; on the metagenome 1.3's two full rounds are faster than 1.1's two, and the extra
+  time is the targeted rounds and the re-scoring that make 1.3 the most accurate on every
+  low-depth member.
+- **HiFi 10× and 8×**: one error more than 1.2 (3 vs 2; 44 vs 43). **HiFi 25×**: 4 % slower
+  than 1.2 (32.4 vs 31.1 s), in 24 % less memory.
+- The report needs Rust 1.88 and the system font libraries; `--no-default-features` builds
+  without them.
 
 ---
 
@@ -457,9 +596,12 @@ hash-map minimizer lookups and allocation-free segment comparison (52 → 33 s).
 
 ## 🧪 Reproducibility & constraints
 
-- **MSRV: rustc 1.75** (builds with the `apt` toolchain; no `rustup`).
-- Dependencies pinned in `Cargo.lock`; only `flate2` (gzip/BGZF) and `rayon` (threads) are used.
-- `#![forbid(unsafe_code)]` on the core crate.
+- **MSRV: rustc 1.88** (`rust-version` in `Cargo.toml`; required by `rustyomestats`).
+- Dependencies pinned in `Cargo.lock`: `flate2` (gzip/BGZF) and `rayon` (threads) for the
+  assembler; `rustyomestats` (optional, default feature `report`) for the report's statistics
+  and figures. `--no-default-features` builds the assembler on `flate2` + `rayon` alone.
+- `#![forbid(unsafe_code)]` on the whole crate (library and binary). Dependencies are not
+  covered by that guarantee.
 - Deterministic: repeated runs (FASTQ or BAM input) give bit-identical assemblies for a given
   thread count and memory plan. The number of overlap-index batches and polishing groups follows
   the memory limit (batches are equal-sized, so small changes in free memory do not change the
@@ -473,13 +615,28 @@ hash-map minimizer lookups and allocation-free segment comparison (52 → 33 s).
 ## 📊 Benchmark
 
 Every number below is measured, none estimated. One machine (2 vCPU, 7.8 GB RAM), every run
-`-t 2`, all runs strictly sequential with nothing else running, all in one session
-(2026-11-25/26; RustyFly 1.1 run at its start and end took 28.8 s and 29.9 s on the HiFi data,
-so machine speed was stable). Flye 2.9.6 with its stock settings. Flye's raw-read modes
-(`--nano-raw`, `--pacbio-raw`) abort at start-up with `std::bad_alloc` on this machine (their
-k-mer counter allocates a fixed table larger than the RAM); to compare at all, Flye was also run
-with that one counter switched to its sparse variant (`_kmerCounter.count(false)`, marked
-*Flye-nf*); nothing else in Flye was changed. Peak RAM is the maximum resident set size.
+`-t 2`, strictly sequential with nothing else running. RustyFly 1.3 was run on 2026-12-03
+together with **RustyFly 1.1 and 1.2 on the same data, interleaved** (each set in one
+stretch: 1.3, then 1.1, then 1.2), so their wall times compare directly; the machine's speed
+drifts by up to ~20 % over hours on this shared host (RustyFly 1.2 on the HiFi data: 29.8 s on
+2026-11-25, 31.1–36.6 s on 2026-12-03). Flye 2.9.6 (stock settings) was run on 2026-11-25/26
+on the same machine and data; its raw-read modes abort with `std::bad_alloc` here, so for
+raw reads Flye was also run with its k-mer counter switched to the sparse variant
+(*Flye-nf*; nothing else changed). Peak RAM is the maximum resident set size; RustyFly 1.3's
+includes writing `report.html` and `stats/`.
+
+### At a glance: where 1.2 trailed Flye or 1.1
+
+| Item (1.2 benchmark) | Flye 2.9.6 | RustyFly 1.1 | RustyFly 1.2 | **RustyFly 1.3** |
+|---|:---:|:---:|:---:|:---:|
+| R10 *E. coli*: errors | 1 | 859 (+2 misjoins) | 4 | **0** |
+| R10 *E. coli*: wall time | 5:27.5 | 33.6 s | 1:00.4 | **32.9 s** |
+| HiFi 15×: errors | 0 | 1 | 1 | **0** |
+| Diploid eukaryote: errors per kb | 1.603 | 1.932 | 1.619 | **1.562** |
+| Diploid eukaryote: peak RAM, default | 2,958 MB | 4,404 MB | 3,460 MB | **2,072 MB** |
+| Metagenome: peak RAM | 1,576 MB | 2,249 MB | 1,975 MB | **1,151 MB** |
+| Metagenome 3–6× members: errors per 100 kb | 118.5 / 394.5 / 510.6 | 74.8 / 241.7 / 336.4 | 77.1 / 262.3 / 366.2 | **67.0 / 233.4 / 330.8** |
+| Raw R9 *E. coli*: errors / wall time | 5,971 / 7:15.4 (Flye-nf) | 10,569 / **1:04.9** | 2,533 / 2:09.9 | **2,480** / 1:32.1 |
 
 ### Real data: PacBio HiFi, *E. coli* K-12 MG1655
 
@@ -489,45 +646,48 @@ with that one counter switched to its sparse variant (`_kmerCounter.count(false)
 | Input | unaligned BAM, 444 MB (with kinetics) → 13,085 reads, 118.8 Mb, all `rq ≥ 0.99` (25.6×), read N50 10.0 kb |
 | Reference | NC_000913.3 (*E. coli* K-12 MG1655, 4,641,652 bp) |
 
-| | Flye 2.9.6 | RustyFly 1.1 | **RustyFly 1.2** (FASTQ) | **RustyFly 1.2** (BAM) |
-|---|:---:|:---:|:---:|:---:|
-| Contigs | 1, circular | 1, circular | **1, circular** | **1, circular** |
-| Chromosome length | 4,638,970 bp | 4,638,970 bp | 4,638,970 bp | 4,638,970 bp |
-| Differences from NC_000913.3 | 11 | 11 (the same) | 11 (the same) | 11 (the same) |
-| Assembler-specific errors | 0 | 0 | **0** | **0** |
-| Wall time | 3 min 25.9 s | 30.1 s (repeats 28.8, 29.9 s) | **29.8 s** (repeats 30.1, 31.0 s) | 32.1 s (1.1: 33.6 s) |
-| Peak RAM | 1,125 MB | 503 MB | **467 MB** | 514 MB (1.1: 512 MB) |
+| | Flye 2.9.6 | RustyFly 1.1 | RustyFly 1.2 | **RustyFly 1.3** (FASTQ) | **RustyFly 1.3** (BAM) |
+|---|:---:|:---:|:---:|:---:|:---:|
+| Contigs | 1, circular | 1, circular | 1, circular | **1, circular** | **1, circular** |
+| Differences from NC_000913.3 | 11 | 11 (the same) | 11 (the same) | 11 (the same) | 11 (the same) |
+| Assembler-specific errors | 0 | 0 | 0 | **0** | **0** |
+| Wall time | 3:25.9 (Nov) | 30.1 s (Nov) | 31.1 s | 32.4 s | 34.1 s |
+| Peak RAM | 1,125 MB | 503 MB | 466 MB | **354 MB** | 403 MB |
 
-All four chromosomes are **identical base for base** (they differ only in where the circle
-starts). They differ from NC_000913.3 at the same 11 sites (4 SNPs, 2 insertions totalling
-182 bp, 5 deletions totalling 2,864 bp, including IS-sized deletions of 776, 776 and 1,199 bp);
-the reads carry the assembly allele, so these are differences of this isolate from the reference
-strain record, not assembly errors. RustyFly 1.2 is **6.9× faster** than Flye in **41 % of its
-memory** — the same speed as 1.1 here, with 7 % less memory.
+All five chromosomes are **identical base for base** (they differ only in where the circle
+starts; RustyFly 1.2 and 1.3 give the same file, MD5 `2f9c2f47a293…`). They differ from
+NC_000913.3 at the same 11 sites (4 SNPs, 2 insertions totalling 182 bp, 5 deletions totalling
+2,864 bp, including IS-sized deletions of 776, 776 and 1,199 bp); the reads carry the assembly
+allele, so these are differences of this isolate from the reference strain record, not assembly
+errors. RustyFly 1.3 matches 1.2's speed here in 24 % less memory, and is 6× faster than Flye in
+31 % of its memory.
 
 ### Coverage stress test
 
 Random read subsamples of the HiFi data (fixed seed, identical input to every tool), scored
 against the verified chromosome above. QV = −10·log₁₀(error bp / covered bp); 69.7 is the
-ceiling for a zero-error 4.64 Mb assembly.
+ceiling for a zero-error 4.64 Mb assembly. Flye, 1.1 and 1.2 from November.
 
 | Depth | Assembler | Contigs | Genome covered | Errors | QV | Wall | Peak RAM |
 |:-----:|-----------|:-------:|:--------------:|-------:|:--:|-----:|---------:|
 | 15× | Flye | 1 (circular) | 100 % | **0** | **69.7** | 2:14.8 | 1,050 MB |
 | 15× | RustyFly 1.1 | 1 (circular) | 100 % | 1 | 66.7 | 14.2 s | 360 MB |
-| 15× | **RustyFly 1.2** | 1 (circular) | 100 % | 1 | 66.7 | 15.7 s | **351 MB** |
+| 15× | RustyFly 1.2 | 1 (circular) | 100 % | 1 | 66.7 | 15.7 s | 351 MB |
+| 15× | **RustyFly 1.3** | 1 (circular) | 100 % | **0** | **69.7** | 17.1 s | **309 MB** |
 | 10× | Flye | 3 | **100 %** | 28 | 52.2 | 2:08.8 | 847 MB |
 | 10× | RustyFly 1.1 | **2** | 99.87 % | 4 | 60.6 | **9.2 s** | **298 MB** |
-| 10× | **RustyFly 1.2** | **2** | 99.87 % | **2** | **63.6** | 10.8 s | 353 MB |
+| 10× | RustyFly 1.2 | **2** | 99.87 % | **2** | **63.6** | 10.8 s | 353 MB |
+| 10× | **RustyFly 1.3** | **2** | 99.87 % | 3 | 61.9 | 12.3 s | 336 MB |
 | 8× | Flye | 10 | 99.35 % | 61 | 48.7 | 1:17.0 | 716 MB |
-| 8× | RustyFly 1.1 | 5 | **99.74 %** | **39** | **50.7** | **7.5 s** | **303 MB** |
-| 8× | **RustyFly 1.2** | **4** | **99.74 %** | 43 | 50.2 | 8.3 s | 331 MB |
+| 8× | RustyFly 1.1 | 5 | **99.74 %** | **39** | **50.7** | **7.5 s** | 303 MB |
+| 8× | RustyFly 1.2 | **4** | **99.74 %** | 43 | 50.2 | 8.3 s | 331 MB |
+| 8× | **RustyFly 1.3** | **4** | **99.74 %** | 44 | 50.2 | 10.0 s | **293 MB** |
 
-Where Flye is ahead: at 15× its chromosome has no error, while RustyFly 1.2 calls one T
-homopolymer a base too long (TTTT for TTT; 1.1's one error was a different site); at 10×
-RustyFly leaves out 6.1 kb at the *rrnA* operon, which only one read spans — RustyFly does not
-join contigs on single-read evidence, while Flye keeps the repeat copy at a contig end. At 8×,
-1.2 makes 4 more errors than 1.1 but one contig fewer and 7.2 kb less duplicated sequence.
+At 15× RustyFly 1.3 now matches Flye's error-free chromosome (1.2 called one T homopolymer a
+base too long). At 10× and 8× it makes one error more than 1.2 (3 vs 2; 44 vs 43), still a
+tenth and three-quarters of Flye's; RustyFly leaves out 6.1 kb at the *rrnA* operon at 10×,
+which only one read spans (RustyFly does not join contigs on single-read evidence, while Flye
+keeps the repeat copy at a contig end).
 
 ### Simulated *E. coli*, other read types
 
@@ -536,27 +696,30 @@ origin, so no assembler can close the circle). R10: `nanopore2023` models, mean 
 6,882 reads, 103.4 Mb (22×), N50 21.8 kb. Raw R9: `nanopore2020`, identity 89 % (max 95 %),
 11,818 reads, 139.3 Mb (30×), N50 17.2 kb. CLR: `pacbio2016`, identity 87 % (max 94 %), 10,123
 reads, 139.3 Mb (30×), N50 18.5 kb. Errors = mismatch and indel events against the reference.
+RustyFly 1.1, 1.2 and 1.3 from 2026-12-03 (interleaved); Flye from November.
 
 | Reads | Assembler | Contigs | Genome covered | Misjoins | Errors | QV | Wall | Peak RAM |
 |-------|-----------|:-------:|:--------------:|:--------:|-------:|:--:|-----:|---------:|
-| R10 | Flye | 2 (+ a spurious 6.7 kb circle) | **100 %** | 0 | **1** | **66.7** | 5:27.5 | 1,152 MB |
-| R10 | RustyFly 1.1 | 2 | 98.48 % (74 kb duplicated) | 2 | 859 | 35.8 | **31.8 s** | **649 MB** |
-| R10 | **RustyFly 1.2** | **1** | 99.95 % | 0 | 4 | 59.7 | 56.9 s | 675 MB |
+| R10 | Flye | 2 (+ a spurious 6.7 kb circle) | **100 %** | 0 | 1 | 66.7 | 5:27.5 | 1,152 MB |
+| R10 | RustyFly 1.1 | 2 | 98.48 % (74 kb duplicated) | 2 | 859 | 35.8 | 33.6 s | 649 MB |
+| R10 | RustyFly 1.2 | **1** | 99.95 % | 0 | 4 | 59.7 | 1:00.4 | 677 MB |
+| R10 | **RustyFly 1.3** | **1** | 99.95 % | 0 | **0** | **69.7** | **32.9 s** | **442 MB** |
 | raw R9 | Flye | *aborts: `std::bad_alloc`* | | | | | 0.8 s | |
 | raw R9 | Flye-nf | 1 | 99.95 % | 0 | 5,971 | 28.7 | 7:15.4 | 3,592 MB |
-| raw R9 | RustyFly 1.1 | 4 | 97.45 % | 0 | 10,569 | 23.7 | **59.1 s** | **1,511 MB** |
-| raw R9 | **RustyFly 1.2** | **1** | **99.997 %** | 0 | **2,533** | **30.4** | 2:05.9 | 1,760 MB |
+| raw R9 | RustyFly 1.1 | 4 | 97.45 % | 0 | 10,569 | 23.7 | **1:04.9** | 1,511 MB |
+| raw R9 | RustyFly 1.2 | **1** | **99.997 %** | 0 | 2,533 | 30.4 | 2:09.9 | 1,760 MB |
+| raw R9 | **RustyFly 1.3** | **1** | **99.997 %** | 0 | **2,480** | **31.1** | 1:32.1 | **842 MB** |
 | CLR | Flye | *aborts: `std::bad_alloc`* | | | | | 0.8 s | |
 | CLR | Flye-nf | 1 | **100.00 %** | 0 | 6,692 | 28.4 | 9:32.3 | 3,591 MB |
-| CLR | RustyFly 1.1 | *no contigs (20 overlaps passed)* | | | | | 11.2 s | 1,056 MB |
-| CLR | **RustyFly 1.2** | **1** | 99.99 % | 0 | **5,257** | **28.7** | **2:24.3** | **2,091 MB** |
+| CLR | RustyFly 1.1 | *no contigs (20 overlaps passed)* | | | | | 11.2 s (Nov) | 1,056 MB |
+| CLR | RustyFly 1.2 | **1** | 99.99 % | 0 | 5,257 | 28.7 | 2:24.1 | 2,095 MB |
+| CLR | **RustyFly 1.3** | **1** | 99.99 % | 0 | **5,251** | **28.7** | **1:46.1** | **960 MB** |
 
-On R10 reads Flye is more accurate (1 error to RustyFly's 4) and 5.8× slower; RustyFly gives
-one contig where Flye gives a chromosome plus a 6.7 kb circle that is not in the genome. On raw
-reads RustyFly 1.2 makes 2.4× (R9) and 1.3× (CLR) fewer errors than Flye-nf, 3.5–4× faster, in
-49–58 % of the memory. RustyFly 1.2 is slower than 1.1 on these reads because it polishes them in 4
-rounds instead of 2 (overlapping takes the same time); 1.1's speed came with misjoins,
-duplications and, on CLR, no assembly at all.
+On R10 reads RustyFly 1.3 is now error-free (Flye: 1 error and a 6.7 kb circle that is not in
+the genome), as fast as 1.1 and 10× faster than Flye. On raw reads it makes 2.4× (R9) and
+1.3× (CLR) fewer errors than Flye-nf, 4.7–5.4× faster, in 23–27 % of its memory. Where 1.3 is
+not ahead: on raw R9 reads 1.1 is still 1.4× faster — with four contigs instead of one, 2.6 %
+of the genome missing and four times the errors.
 
 ### Diploid, repeat-rich eukaryote (simulated)
 
@@ -571,38 +734,27 @@ errors, 0.5 % chimeric reads. Contigs scored against haplotype 1 (coverage, misj
 contig jumping by > 10 kb, to another chromosome or strand) and errors against the better
 haplotype per contig. Haplotype switches at heterozygous SVs, which every collapsed assembly
 makes, are not counted as misjoins. The haplotypes differ at ~3.3 sites per kb, so a collapsed
-contig that takes either allele at random differs from either haplotype at ~1.65 per kb — the
-level all three assemblers reach.
+contig that takes either allele at random differs from either haplotype at ~1.65 per kb; the
+errors per kb below are mostly that floor. Flye, 1.1 and 1.2 from November.
 
-| | Flye 2.9.6 | RustyFly 1.1 | **RustyFly 1.2** | **RustyFly 1.2** `--max-mem 2g` |
-|---|:---:|:---:|:---:|:---:|
-| Contigs | 15 | 39 | **6** | **5** |
-| Largest contig | 8.10 Mb | 3.81 Mb | **11.99 Mb** (chr1, complete) | **11.99 Mb** (chr1) + 8.13 Mb (chr3), complete |
-| NG50 / NG90 | 6.96 / 2.15 Mb | 1.33 / 0.29 Mb | 6.99 / 2.92 Mb | **8.13 / 6.99 Mb** |
-| Haplotype 1 covered | 99.76 % | 91.26 % | **99.98 %** | **99.98 %** |
-| Misjoins | 0 | 2 | 0 | 0 |
-| Errors per kb (best haplotype) | **1.603** | 1.932 | 1.619 | 1.623 |
-| Mitochondrion | 32.5 kb circle (two copies) | 16.5 kb circle, exact (and a false 1.67 Mb nuclear circle) | **16.5 kb circle, exact** | **16.5 kb circle, exact** |
-| Wall time | 40:19.6 | **6:06.3** | 10:50.7 | 11:51.4 |
-| Peak RAM | 2,958 MB | 4,404 MB | 3,460 MB | **1,878 MB** (limit 1,907 MB) |
+| | Flye 2.9.6 | RustyFly 1.1 | RustyFly 1.2 | **RustyFly 1.3** | **RustyFly 1.3** `--max-mem 2g` |
+|---|:---:|:---:|:---:|:---:|:---:|
+| Contigs | 15 | 39 | 6 | **6** | **6** |
+| Largest contig | 8.10 Mb | 3.81 Mb | 11.99 Mb (chr1) | **11.99 Mb** (chr1, complete) | 8.13 Mb |
+| NG50 / NG90 | 6.96 / 2.15 Mb | 1.33 / 0.29 Mb | 6.99 / 2.92 Mb | 7.03 / 2.89 Mb | **7.93 / 4.07 Mb** |
+| Haplotype 1 covered | 99.76 % | 91.26 % | 99.98 % | **99.98 %** | **99.98 %** |
+| Misjoins | 0 | 2 | 0 | **0** | **0** |
+| Errors per kb (best haplotype) | 1.603 | 1.932 | 1.619 | **1.562** | **1.564** |
+| Mitochondrion | 32.5 kb circle (two copies) | 16.5 kb circle, exact (and a false 1.67 Mb nuclear circle) | 16.5 kb circle, exact | **16.5 kb circle, exact** | **16.5 kb circle, exact** |
+| Wall time | 40:19.6 | **6:06.3** | 10:50.7 | 8:33.3 | 9:46.7 |
+| Peak RAM | 2,958 MB | 4,404 MB | 3,460 MB | **2,072 MB** | **1,419 MB** (limit 1,907 MB) |
 
-RustyFly 1.2 is 3.7× faster than Flye, with less than half of Flye's contigs and chromosome 1
-complete (chromosomes 1 and 3 with `--max-mem 2g`). Where Flye is ahead: 1 % fewer errors per
-kb, and less memory than RustyFly's default run, which uses what is free — with `--max-mem 2g`
-RustyFly stays under the limit. The two RustyFly 1.2 runs differ because the memory limit
-changes the overlap batch plan (2 batches by default, 4 at 2 GB); both are deterministic. The
-remaining breaks are at chromosome 2's segmental duplication and chromosome 3's second
-satellite array. 1.1 was faster but left 8.7 % of the genome out, broke it into 39 contigs and
-made 2 misjoins; earlier 1.2 builds without the haplotype changes gave 17 contigs (NG50
-3.19 Mb) and one misjoin through a segmental duplication.
-
-`rustyfly phase` on the same reads (same assembly, bit for bit) splits 4 of the 5 nuclear
-contigs (27.2 Mb) into **27 haplotype blocks: 52.2 Mb, block N50 3.10 Mb**, each matching one
-haplotype over its whole aligned length, with **0.127 differences per kb** from that haplotype
-(0.107 substitutions, 0.020 small indels) against 1.599 for the collapsed contigs. Structural
-variants are not phased: 39 indels of 0.9–9 kb remain in the blocks (22 where a block keeps
-sequence its haplotype lacks, 17 where it lacks sequence its haplotype has). The 2.92 Mb contig
-stays whole. Phasing adds 3:57 and 94 MB (14:57.2 and 3,554 MB in all).
+RustyFly 1.3 makes **2.6 % fewer errors per kb than Flye**, in **30 % less memory** with its
+default (free-memory) limit, 4.7× faster, with 6 contigs to Flye's 15 and chromosome 1 complete.
+Against 1.2, per kb: substitutions 1.411 → 1.407, insertions 0.159 → 0.075, deletions
+0.049 → 0.080.
+The default and 2 GB runs differ because the memory limit changes the overlap batch plan
+(1 batch by default, 3 at 2 GB) and with it the minimizer cutoffs; both are deterministic.
 
 ### Metagenome (simulated)
 
@@ -611,38 +763,36 @@ elements), a second strain of one of them (99 % ANI), two plasmids (60 kb at 150
 750×) and a 45 kb phage at 600×. Nanopore R10-like reads: 36,448 reads, 436.5 Mb, N50 15.6 kb,
 mean 2.0 % error. Each cell: share of the member covered · contigs · errors per 100 kb (against
 the member each contig block matches best). Circularity from each assembler's own contig table.
+RustyFly 1.1/1.2/1.3 from 2026-12-03, Flye from November.
 
-| Member | Length | Depth | Flye `--meta` | RustyFly 1.1 | **RustyFly 1.2** |
-|--------|-------:|------:|:---:|:---:|:---:|
-| sp1 | 1.0 Mb | 100× | 100 % · 1 circular · 0.0 | 100 % · 1 circular · 0.0 | 100 % · 1 circular · 0.1 |
-| sp2 | 1.5 Mb | 50× | 100 % · 1 circular · 0.0 | 100 % · 1 circular · 0.0 | 100 % · 1 circular · 0.0 |
-| sp3 + sp3b (strains) | 2 × 2.0 Mb | 25× + 25× | 1 circular, mixed · 483 / 459 | 1 circular, mixed · 491 | 1 circular, mixed · 492 |
-| sp4 | 2.5 Mb | 15× | 100 % · 1 circular · 0.1 | 100 % · 1 circular · 0.0 | 100 % · 1 circular · 0.0 |
-| sp5 | 3.0 Mb | 10× | 99.97 % · 1 · 10.9 | 99.99 % · 1 · 7.1 | 99.99 % · 1 · **6.9** |
-| sp6 | 3.5 Mb | 6× | 99.01 % · 9 · 118.5 | **99.28 % · 6** · **74.8** | **99.28 % · 6** · 77.1 |
-| sp7 | 4.0 Mb | 4× | 96.13 % · 24 · 394.5 | **98.13 % · 20** · **241.7** | **98.13 % · 20** · 262.3 |
-| sp8 | 5.0 Mb | 3× | 53.96 % · **26** · 510.6 | 75.56 % · 28 · **336.4** | **78.42 %** · 30 · 366.2 |
-| plasmid | 60 kb | 150× | 100 % · 1 circular, 60,344 bp · 0.0 | 100 % · 1 circular, exact | 100 % · 1 circular, exact |
-| plasmid | 8 kb | 750× | 100 % · 1 circular, 31,962 bp · 40.7 | 100 % · 1 circular, exact | 100 % · 1 circular, exact |
-| phage | 45 kb | 600× | 100 % · 1 circular, exact | 100 % · 1 circular, exact | 100 % · 1 circular, exact |
-| **Contigs / total** | | | 67 / 20.16 Mb | 62 / 21.29 Mb | 64 / 21.43 Mb |
-| **Wall / peak RAM** | | | 17:22.2 / **1,576 MB** | **3:47.9** / 2,240 MB | 5:19.2 / 1,973 MB |
+| Member | Length | Depth | Flye `--meta` | RustyFly 1.1 | RustyFly 1.2 | **RustyFly 1.3** |
+|--------|-------:|------:|:---:|:---:|:---:|:---:|
+| sp1 | 1.0 Mb | 100× | 100 % · 1 circular · 0.0 | 100 % · 1 circular · 0.0 | 100 % · 1 circular · 0.1 | 100 % · 1 circular · 0.1 |
+| sp2 | 1.5 Mb | 50× | 100 % · 1 circular · 0.0 | 100 % · 1 circular · 0.0 | 100 % · 1 circular · 0.0 | 100 % · 1 circular · 0.0 |
+| sp3 + sp3b (strains) | 2 × 2.0 Mb | 25× + 25× | 1 circular, mixed · 483 / 459 | 1 circular, mixed · 491 | 1 circular, mixed · 492 | 1 circular, mixed · 484 |
+| sp4 | 2.5 Mb | 15× | 100 % · 1 circular · 0.1 | 100 % · 1 circular · 0.0 | 100 % · 1 circular · 0.0 | 100 % · 1 circular · 0.0 |
+| sp5 | 3.0 Mb | 10× | 99.97 % · 1 · 10.9 | 99.99 % · 1 · 7.1 | 99.99 % · 1 · 6.9 | 99.99 % · 1 · **5.9** |
+| sp6 | 3.5 Mb | 6× | 99.01 % · 9 · 118.5 | **99.28 % · 6** · 74.8 | **99.28 % · 6** · 77.1 | **99.28 % · 6 · 67.0** |
+| sp7 | 4.0 Mb | 4× | 96.13 % · 24 · 394.5 | **98.13 % · 20** · 241.7 | **98.13 % · 20** · 262.3 | **98.13 % · 20 · 233.4** |
+| sp8 | 5.0 Mb | 3× | 53.96 % · **26** · 510.6 | 75.56 % · 28 · 336.4 | **78.42 %** · 30 · 366.2 | **78.42 %** · 30 · **330.8** |
+| plasmid | 60 kb | 150× | 100 % · 1 circular, 60,344 bp · 0.0 | 100 % · 1 circular, exact | 100 % · 1 circular, exact | 100 % · 1 circular, exact |
+| plasmid | 8 kb | 750× | 100 % · 1 circular, 31,962 bp · 40.7 | 100 % · 1 circular, exact | 100 % · 1 circular, exact | 100 % · 1 circular, exact |
+| phage | 45 kb | 600× | 100 % · 1 circular, exact | 100 % · 1 circular, exact | 100 % · 1 circular, exact | 100 % · 1 circular, exact |
+| **Contigs / total** | | | 67 / 20.16 Mb | 62 / 21.29 Mb | 64 / 21.43 Mb | 64 / 21.43 Mb |
+| **Wall time** | | | 17:22.2 | **3:35.1** | 5:07.8 | 4:19.8 ¹ |
+| **Peak RAM** | | | 1,576 MB | 2,249 MB | 1,975 MB | **1,151 MB** ¹ |
 
-Every contig of every assembly belongs to a community member. All three assemblers close
-sp1–sp4, both plasmids and the phage as circles; RustyFly gives each small replicon as one exact
-turn, where Flye gives the 8 kb plasmid as a 32 kb circle of four copies and repeats 344 bp of
-the 60 kb plasmid at its junction. On the 3–10× genomes RustyFly 1.2 covers as much or more
-(3×: 78.4 % against 54.0 %) with 28–37 % fewer errors per 100 kb, 3.3× faster than Flye. None
-of the three separates the two 25× strains (1.0 % divergent): each assembles one 2.0 Mb circle
-that mixes their alleles, 0.46–0.49 % from either strain (Flye's contig matches sp3 best over
-81 % of its length and sp3b over 19 %; RustyFly's matches sp3 throughout). `rustyfly phase` on
-the same reads splits that contig, and no other, into two strains of 2,000,000 bp that are
-**identical to sp3 and to sp3b** (0 differences each, each one complete turn of its circular
-genome). Phasing adds 58 s and 58 MB to the assembly run (6:20.9 and 2,031 MB in all). Where
-Flye is ahead: 20 % less memory.
-Against 1.1, RustyFly 1.2 covers 2.9 points more of the 3× genome but makes 3–9 % more errors
-per 100 kb on the 3–6× genomes, and takes 40 % longer: reads with 2 % error now get 4
-polishing rounds instead of 2 (the last two change the total length by under 250 bp).
+¹ Run interleaved with 1.1 (and 1.2 earlier the same day). The final 1.3 build gives the
+identical assembly (same MD5); re-run an hour later it took 4:37.2 at 1,153 MB peak.
+
+RustyFly 1.3 uses **27 % less memory than Flye** (1.2: 25 % more) and has the fewest errors
+of all four on every member of 3–10× depth, while covering 2.9 points more of the 3× genome
+than 1.1; it is 4× faster than Flye. Where 1.3 is not ahead: 1.1 is 1.2× faster (3:35 vs 4:20)
+— 1.3's two full polishing rounds are now faster than 1.1's two (89 s vs 98 s), but the two
+targeted rounds and the re-scoring add 44 s. No assembler separates the two 25× strains
+(1.0 % divergent) in assembly mode: each assembles one 2.0 Mb circle that mixes their alleles.
+`rustyfly phase` on the same reads splits that contig, and no other, into two strains of
+2,000,000 bp **identical to sp3 and to sp3b** (0 differences each) — 5:18.7 and 1,152 MB in all (phasing adds about a minute).
 
 ### Metatranscriptome (simulated)
 
@@ -651,29 +801,29 @@ internal exon, expressed over four orders of magnitude (up to 4,556×); nanopore
 82,214 reads, 150 Mb, N50 2.0 kb, mean 3.0 % error, 0.3 % chimeric. Share of transcripts
 recovered over ≥ 90 % of their length, by expression depth:
 
-| Depth | Transcripts | RustyFly 1.1 | **RustyFly 1.2** |
-|------:|------------:|:---:|:---:|
-| < 1× | 234 | 1.3 % | **21.4 %** |
-| 1–3× | 270 | 6.7 % | **64.8 %** |
-| 3–10× | 373 | 14.2 % | **86.6 %** |
-| 10–100× | 533 | 31.5 % | **92.5 %** |
-| ≥ 100× | 159 | 53.5 % | **91.2 %** |
-| Isoforms (≥ 90 %) | 69 | 13 | **41** |
-| Contigs / wall / peak RAM | | 629 / 2:00.5 / 1,446 MB | 1,255 / 2:48.4 / 2,063 MB |
+| Depth | Transcripts | RustyFly 1.1 | RustyFly 1.2 | **RustyFly 1.3** |
+|------:|------------:|:---:|:---:|:---:|
+| < 1× | 234 | 1.3 % | 21.4 % | 21.4 % |
+| 1–3× | 270 | 6.7 % | 64.8 % | 64.8 % |
+| 3–10× | 373 | 14.2 % | 86.6 % | **86.9 %** |
+| 10–100× | 533 | 31.5 % | **92.5 %** | 92.1 % |
+| ≥ 100× | 159 | 53.5 % | 91.2 % | **91.8 %** |
+| Isoforms (≥ 90 %) | 69 | 13 | 41 | **42** |
+| Contigs / wall / peak RAM | | 629 / 2:00.5 / 1,446 MB | 1,255 / 2:48.4 / 2,063 MB | 1,255 / **2:20.1** / **1,088 MB** |
 
-Mean identity of the recovered transcripts is 99.4–99.8 % above 3×. Flye is not designed for
-transcripts and was not run.
+Mean identity of the recovered transcripts is 99.4–99.8 % above 3×. 1.1 and 1.2 from November.
+Flye is not designed for transcripts and was not run.
 
 ### Scaling and determinism
 
-The HiFi run with the overlap index split into 6 batches (`--batch-size 20m`) and with a 1 GB
-memory limit gives the **same assembly bit for bit** (MD5 `2f9c2f47a293…`) as the default run
-and its repeat; the 6-batch run peaks at 340 MB instead of 467 MB (32.4 s instead of 29.8 s).
-On the eukaryote, `--max-mem 2g` keeps the whole run under 1.9 GB (4 index batches, 3 polishing
-groups). The large-input crashes of 1.1 (stack overflow; 32-bit posting offsets past ~24 Gb of
-reads) are fixed by construction — see [What changed in 1.2](#-what-changed-in-12). The 32 Gb
-and 104 Gb runs themselves were not repeated here: the benchmark machine has 7.8 GB of RAM, and
-104 Gb of reads alone take ≈ 52 GB packed.
+The HiFi run with the overlap index split into 6 batches (`--batch-size 20m`), with a 1 GB
+memory limit, from the BAM file and repeated gives the **same assembly bit for bit** (MD5
+`2f9c2f47a293…`, also 1.2's); the 6-batch run peaks at 307 MB. On the eukaryote,
+`--max-mem 2g` keeps the whole run, report included, at 1,419 MB (3 index batches, 2
+polishing groups). The large-input crashes of 1.1 (stack overflow; 32-bit posting offsets past
+~24 Gb of reads) were fixed in 1.2 by construction — see
+[What changed in 1.2](#-what-changed-in-12). The 32 Gb and 104 Gb runs themselves were not
+repeated here: the benchmark machine has 7.8 GB of RAM.
 
 ---
 
@@ -687,7 +837,7 @@ If you use RustyFly, please cite:
   title   = {{RustyFly}: a pure-Rust long-read metagenomic and
              metatranscriptomic assembler with strain phasing},
   year    = {2026},
-  version = {1.2.0},
+  version = {1.3.0},
   note    = {RAW Molecular Systems LLC},
   url     = {https://github.com/raw-molecular-systems/rustyfly}
 }

@@ -1,12 +1,12 @@
 //! `rustyfly doctor`: verify the runtime environment and prove the pipeline
 //! works by assembling a tiny synthetic dataset in-process.
 
+use crate::assembly::assemble;
+use crate::config::{Params, ReadType};
+use crate::seq::Record;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use rustyfly_core::assembly::assemble;
-use rustyfly_core::config::{Params, ReadType};
-use rustyfly_core::seq::Record;
 use std::io::{Read, Write};
 
 /// Run all checks; returns the process exit code (0 = all passed).
@@ -22,6 +22,7 @@ pub fn run() -> i32 {
     failures += check("banded alignment", check_align());
     failures += check("end-to-end assembly (synthetic)", check_assembly());
     failures += check("strain phasing (synthetic)", check_phasing());
+    failures += check("HTML report (synthetic)", check_report());
 
     println!();
     if failures == 0 {
@@ -52,11 +53,15 @@ fn check(name: &str, res: Result<String, String>) -> i32 {
 }
 
 fn check_build_info() -> Result<String, String> {
-    // If this binary is running, it compiled; report the versions baked in.
+    // If this binary is running, it compiled; report what was built in.
     Ok(format!(
-        "rustyfly {} / core {}",
-        env!("CARGO_PKG_VERSION"),
-        rustyfly_core::VERSION
+        "rustyfly {}{}",
+        crate::VERSION,
+        if cfg!(feature = "report") {
+            " (with HTML report)"
+        } else {
+            ""
+        }
     ))
 }
 
@@ -92,19 +97,19 @@ fn check_threads() -> Result<String, String> {
     let n = std::thread::available_parallelism()
         .map(|x| x.get())
         .unwrap_or(1);
-    rustyfly_core::set_threads(n);
+    crate::set_threads(n);
     Ok(format!("{n} logical core(s) available"))
 }
 
 fn check_sketch() -> Result<String, String> {
-    use rustyfly_core::minimizer::sketch;
+    use crate::minimizer::sketch;
     let seq = b"ACGTACGTACGTTGCATTGCAACGTACGTACGTACGTACGTAAGGCCTTAACCGGTT";
     let m = sketch(seq, 15, 5);
     if m.is_empty() {
         return Err("no minimizers produced".into());
     }
     // Reverse complement must yield the same canonical set.
-    let rc = rustyfly_core::seq::revcomp(seq);
+    let rc = crate::seq::revcomp(seq);
     let m2 = sketch(&rc, 15, 5);
     let mut h1: Vec<u64> = m.iter().map(|x| x.hash).collect();
     let mut h2: Vec<u64> = m2.iter().map(|x| x.hash).collect();
@@ -120,7 +125,7 @@ fn check_sketch() -> Result<String, String> {
 }
 
 fn check_align() -> Result<String, String> {
-    use rustyfly_core::align::banded_align;
+    use crate::align::banded_align;
     let a = b"ACGTACGTACGTACGTACGT";
     let b = b"ACGTACGTAGGTACGTACGT"; // one substitution
     let al = banded_align(a, b, 6);
@@ -136,7 +141,7 @@ fn check_align() -> Result<String, String> {
 
 /// Build a synthetic two-genome metagenome, assemble it, and confirm contigs.
 fn check_assembly() -> Result<String, String> {
-    let reads = rustyfly_core::store::ReadStore::from_records(&synthetic_reads());
+    let reads = crate::store::ReadStore::from_records(&synthetic_reads());
     let mut p = Params::for_read_type(ReadType::NanoRaw);
     p.enable_meta();
     p.min_overlap = 500;
@@ -147,7 +152,7 @@ fn check_assembly() -> Result<String, String> {
     }
     // Sanity: GFA and info render without panic.
     let _ = asm.to_gfa();
-    let _ = rustyfly_core::stats::assembly_info(&asm);
+    let _ = crate::stats::assembly_info(&asm);
     Ok(format!(
         "{} contig(s), N50 {} bp, {} reads",
         stats.n_contigs,
@@ -156,14 +161,68 @@ fn check_assembly() -> Result<String, String> {
     ))
 }
 
+/// Assemble the synthetic metagenome and render its report (with the
+/// rustyomestats statistics and figures when built with `report`) into a
+/// temporary directory.
+fn check_report() -> Result<String, String> {
+    let reads = crate::store::ReadStore::from_records(&synthetic_reads());
+    let mut p = Params::for_read_type(ReadType::NanoRaw);
+    p.enable_meta();
+    p.min_overlap = 500;
+    p.polish_iters = 1;
+    let (asm, stats) = assemble(&reads, &p, &|_| {}).map_err(|e| e.to_string())?;
+    let dir = std::env::temp_dir().join(format!("rustyfly_doctor_report_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let fasta = dir.join("assembly.fasta");
+    std::fs::write(&fasta, crate::stats::assembly_to_fasta(&asm))
+        .map_err(|e| format!("cannot write {}: {e}", fasta.display()))?;
+    let contigs = asm
+        .contigs
+        .iter()
+        .map(|c| {
+            crate::report::ContigRow::new(&c.name, &c.seq, c.coverage, c.circular, c.is_repeat)
+        })
+        .collect();
+    let inputs = ["synthetic".to_string()];
+    let inp = crate::report::ReportInput {
+        command: "rustyfly doctor".into(),
+        read_type: p.read_type.label(),
+        mode: "metagenomic",
+        threads: 1,
+        mem_limit_mb: p.mem_limit() >> 20,
+        inputs: &inputs,
+        reads: reads.len(),
+        read_bases: reads.total_bases(),
+        filtered: 0,
+        seconds: 0.0,
+        peak_mb: crate::sys::rss().1 >> 20,
+        stats: &stats,
+        contigs,
+        outputs: vec![("assembly.fasta".into(), "contigs".into())],
+    };
+    let res = crate::report::write_report(&dir, &fasta, &inp).and_then(|path| {
+        let html = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        let figures = html.matches("data:image/png;base64,").count();
+        if !html.trim_end().ends_with("</html>") {
+            return Err("report.html is incomplete".into());
+        }
+        if cfg!(feature = "report") && figures == 0 {
+            return Err("no rustyomestats figures in report.html".into());
+        }
+        Ok(format!("{} KB, {figures} figure(s)", html.len() >> 10))
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    res
+}
+
 /// Phase a synthetic *two-strain single genome* and confirm the phaser actually
 /// SEPARATES it into distinct strains (not merely that it runs).
 fn check_phasing() -> Result<String, String> {
-    let reads = rustyfly_core::store::ReadStore::from_records(&synthetic_strain_reads());
+    let reads = crate::store::ReadStore::from_records(&synthetic_strain_reads());
     let mut p = Params::for_read_type(ReadType::PacbioHifi);
     p.min_overlap = 800;
     let (asm, _) = assemble(&reads, &p, &|_| {}).map_err(|e| e.to_string())?;
-    let strains = rustyfly_core::phase::phase_assembly(&asm, &reads, &p, 0.2);
+    let strains = crate::phase::phase_assembly(&asm, &reads, &p, 0.2);
     if strains.is_empty() {
         return Err("phasing returned no strains".into());
     }

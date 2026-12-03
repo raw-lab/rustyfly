@@ -1,14 +1,34 @@
-[workspace]
-resolver = "2"
-members = ["rustyfly-core", "rustyfly-cli"]
-
-[workspace.package]
-version = "1.2.0"
+[package]
+name = "rustyfly"
+version = "1.3.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.88"
 license = "CC-BY-NC-4.0"
 authors = ["Richard Allen White III <rwhit101@charlotte.edu>", "RAW Molecular Systems LLC"]
 repository = "https://github.com/raw-molecular-systems/rustyfly"
+readme = "README.md"
+description = "Pure-Rust long-read assembler for isolates, large eukaryotes, metagenomes and metatranscriptomes, with strain phasing and HTML reports."
+keywords = ["bioinformatics", "genomics", "assembly", "metagenomics", "long-reads"]
+categories = ["science::bioinformatics::genomics", "command-line-utilities"]
+
+[lib]
+name = "rustyfly"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rustyfly"
+path = "src/main.rs"
+doc = false
+
+[features]
+default = ["report"]
+# Genome statistics and the HTML run report (rustyomestats).
+report = ["dep:rustyomestats"]
+
+[dependencies]
+flate2 = "1.0.28"
+rayon = "1.10"
+rustyomestats = { version = "0.2.1", optional = true }
 
 [profile.release]
 opt-level = 3

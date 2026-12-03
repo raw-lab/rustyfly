@@ -1,53 +1,56 @@
-//! RustyFly command-line entry point.
+//! Command-line interface: argument parsing, the run driver, and `doctor`.
 
-mod banner;
-mod cli;
-mod doctor;
+pub mod args;
+pub mod banner;
+pub mod doctor;
 
-use cli::{Command, RunArgs};
-use rustyfly_core::assembly::assemble;
-use rustyfly_core::phase::{phase_assembly, strains_to_fasta};
-use rustyfly_core::seq::ReadFilter;
-use rustyfly_core::stats::{assembly_info, write_fasta};
-use rustyfly_core::store::ReadStore;
+use crate::assembly::assemble;
+use crate::phase::{phase_assembly, strains_to_fasta};
+use crate::report;
+use crate::seq::ReadFilter;
+use crate::stats::{assembly_info, write_fasta};
+use crate::store::ReadStore;
+use args::{Command, RunArgs};
 use std::io::{BufWriter, Write};
 use std::path::Path;
-use std::process::exit;
 use std::time::Instant;
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let cmd = match cli::parse(&args) {
+/// Run the command line given in `std::env::args`; returns the exit code.
+pub fn main() -> i32 {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = match args::parse(&argv) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("rustyfly: error: {e}");
             eprintln!("try 'rustyfly --help' for usage.");
-            exit(2);
+            return 2;
         }
     };
 
     match cmd {
         Command::Help => {
-            cli::print_help();
+            args::print_help();
+            0
         }
         Command::Version => {
-            cli::print_version();
+            args::print_version();
+            0
         }
-        Command::Doctor => {
-            exit(doctor::run());
-        }
-        Command::Assemble(run) => {
-            if let Err(e) = run_assemble(&run, false) {
+        Command::Doctor => doctor::run(),
+        Command::Assemble(run) => match run_assemble(&run, false) {
+            Ok(()) => 0,
+            Err(e) => {
                 eprintln!("rustyfly: error: {e}");
-                exit(1);
+                1
             }
-        }
-        Command::Phase(run) => {
-            if let Err(e) = run_assemble(&run, true) {
+        },
+        Command::Phase(run) => match run_assemble(&run, true) {
+            Ok(()) => 0,
+            Err(e) => {
                 eprintln!("rustyfly: error: {e}");
-                exit(1);
+                1
             }
-        }
+        },
     }
 }
 
@@ -57,7 +60,7 @@ fn run_assemble(run: &RunArgs, do_phase: bool) -> Result<(), String> {
     let t0 = Instant::now();
 
     // Configure the global thread pool up front.
-    rustyfly_core::set_threads(run.params.threads);
+    crate::set_threads(run.params.threads);
 
     eprintln!("  read type : {}", run.params.read_type.label());
     eprintln!("  threads   : {}", run.params.threads);
@@ -125,7 +128,7 @@ fn run_assemble(run: &RunArgs, do_phase: bool) -> Result<(), String> {
     let alt_note = if asm.alt.is_empty() {
         String::new()
     } else {
-        let alt = rustyfly_core::graph::Assembly {
+        let alt = crate::graph::Assembly {
             contigs: asm.alt.clone(),
             links: Vec::new(),
             alt: Vec::new(),
@@ -139,6 +142,7 @@ fn run_assemble(run: &RunArgs, do_phase: bool) -> Result<(), String> {
 
     // Optional phasing.
     let mut strain_note = String::new();
+    let mut n_strains = None;
     if do_phase {
         eprintln!(
             "      - phasing strains (min allele freq {:.2})",
@@ -147,10 +151,90 @@ fn run_assemble(run: &RunArgs, do_phase: bool) -> Result<(), String> {
         let strains = phase_assembly(&asm, &reads, &run.params, run.min_allele_freq);
         let strain_path = out.join("strains.fasta");
         write_file(&strain_path, strains_to_fasta(&strains))?;
-        strain_note = format!("\n  strains.fasta      {} strain unitig(s)", strains.len());
+        strain_note = format!(
+            "\n    strains.fasta      {} strain unitig(s)",
+            strains.len()
+        );
+        n_strains = Some(strains.len());
+    }
+    drop(reads);
+    let asm_seconds = t0.elapsed().as_secs_f64();
+    let asm_peak_mb = crate::sys::rss().1 >> 20;
+
+    // HTML report (statistics via rustyomestats when built with `report`).
+    let mut report_note = String::new();
+    if run.report {
+        eprintln!("      - writing report.html");
+        let contigs: Vec<report::ContigRow> = asm
+            .contigs
+            .iter()
+            .map(|c| report::ContigRow::new(&c.name, &c.seq, c.coverage, c.circular, c.is_repeat))
+            .collect();
+        let n_alt = asm.alt.len();
+        let n_contigs = asm.contigs.len();
+        drop(asm);
+        let mut outputs = vec![
+            (
+                "assembly.fasta".to_string(),
+                format!("{n_contigs} contig(s)"),
+            ),
+            (
+                "assembly_graph.gfa".to_string(),
+                "assembly graph (GFA v1)".to_string(),
+            ),
+            (
+                "assembly_info.txt".to_string(),
+                "per-contig length, depth, topology".to_string(),
+            ),
+        ];
+        if n_alt > 0 {
+            outputs.push((
+                "haplotigs.fasta".to_string(),
+                format!("{n_alt} duplicated haplotype contig(s)"),
+            ));
+        }
+        if let Some(n) = n_strains {
+            outputs.push(("strains.fasta".to_string(), format!("{n} strain unitig(s)")));
+        }
+        if cfg!(feature = "report") {
+            outputs.push((
+                "stats/".to_string(),
+                "genome statistics tables (CSV) and figures (PNG) from rustyomestats".to_string(),
+            ));
+        }
+        let command = std::iter::once("rustyfly".to_string())
+            .chain(std::env::args().skip(1))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let inp = report::ReportInput {
+            command,
+            read_type: run.params.read_type.label(),
+            mode: mode_label(run),
+            threads: run.params.threads,
+            mem_limit_mb: run.params.mem_limit() >> 20,
+            inputs: &run.inputs,
+            reads: ls.records,
+            read_bases: ls.bases,
+            filtered: ls.filtered,
+            seconds: asm_seconds,
+            peak_mb: asm_peak_mb,
+            stats: &stats,
+            contigs,
+            outputs,
+        };
+        match report::write_report(out, &fasta_path, &inp) {
+            Ok(_) => {
+                report_note =
+                    "\n    report.html        run report (statistics, figures, contigs)".into();
+                if cfg!(feature = "report") {
+                    report_note.push_str("\n    stats/             genome statistics (CSV, PNG)");
+                }
+            }
+            Err(e) => eprintln!("      - warning: report not written: {e}"),
+        }
     }
 
-    // Final report.
+    // Final summary.
     eprintln!();
     eprintln!("=== assembly summary ===");
     for line in stats.summary().lines() {
@@ -158,9 +242,9 @@ fn run_assemble(run: &RunArgs, do_phase: bool) -> Result<(), String> {
     }
     eprintln!();
     eprintln!("  outputs in {}/", run.out_dir);
-    eprintln!("    assembly.fasta     {} contig(s)", asm.contigs.len());
+    eprintln!("    assembly.fasta     {} contig(s)", stats.n_contigs);
     eprintln!("    assembly_graph.gfa GFA v1 graph");
-    eprintln!("    assembly_info.txt  per-contig table{alt_note}{strain_note}");
+    eprintln!("    assembly_info.txt  per-contig table{alt_note}{strain_note}{report_note}");
     eprintln!();
     eprintln!("  completed in {:.2}s", t0.elapsed().as_secs_f64());
     Ok(())
@@ -196,7 +280,7 @@ fn write_file(path: &Path, contents: String) -> Result<(), String> {
 
 /// Peak resident memory so far (Linux `VmHWM`), formatted for the log.
 fn peak_rss() -> String {
-    match rustyfly_core::sys::rss() {
+    match crate::sys::rss() {
         (_, 0) => String::new(),
         (cur, peak) => format!("{}/{}MB", cur >> 20, peak >> 20),
     }
