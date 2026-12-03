@@ -47,28 +47,38 @@ impl ReadType {
 pub struct Params {
     /// Read chemistry preset in effect.
     pub read_type: ReadType,
-    /// Minimizer k-mer length (1..=31).
+    /// Minimizer k-mer length for read overlapping (1..=31).
     pub k: usize,
-    /// Minimizer window length.
+    /// Minimizer window length for read overlapping.
     pub w: usize,
+    /// Minimizer k used to anchor reads onto contigs during polishing.
+    pub polish_k: usize,
+    /// Minimizer window used to anchor reads onto contigs during polishing.
+    pub polish_w: usize,
     /// Absolute floor for the repeat minimizer-occurrence cutoff.
     pub max_minimizer_occ: usize,
-    /// Minimum anchors required to even consider a chain.
+    /// Minimum anchors required to accept a chain.
     pub min_anchors: u32,
-    /// Maximum colinear jump (bp) allowed between consecutive anchors.
+    /// Maximum gap (bp) between consecutive chained anchors before the chain is split.
     pub max_jump: u32,
-    /// Maximum overhang (bp) for an overlap to count as a dovetail.
+    /// Maximum unaligned overhang (bp) at either end for a proper overlap.
     pub max_overhang: u32,
-    /// Fraction of overlap length permitted as overhang before rejection.
+    /// Minimum fraction of the extended overlap that must be aligned.
     pub overhang_ratio: f32,
+    /// Diagonal tolerance (bp) when clustering anchors into one alignment.
+    pub diag_eps: u32,
     /// Minimum overlap length (bp).
     pub min_overlap: usize,
     /// Maximum estimated divergence accepted for an overlap.
     pub max_divergence: f32,
+    /// Indel slop (bp) when judging transitive overlap triangles.
+    pub gap_fuzz: u32,
     /// Minimum per-contig read coverage to keep a contig.
     pub min_coverage: u32,
     /// Number of consensus polishing iterations.
     pub polish_iters: usize,
+    /// Minimum PacBio `rq` predicted accuracy for BAM input (0 = no filter).
+    pub min_rq: f32,
     /// Metagenomic mode (uneven coverage handling).
     pub meta: bool,
     /// Metatranscriptomic / RNA mode.
@@ -84,20 +94,25 @@ pub struct Params {
 impl Params {
     /// Construct the default parameters for a given read type.
     pub fn for_read_type(rt: ReadType) -> Self {
-        // Baseline shared across platforms.
+        // Baseline (noisy long reads).
         let mut p = Params {
             read_type: rt,
             k: 15,
             w: 5,
+            polish_k: 15,
+            polish_w: 5,
             max_minimizer_occ: 200,
             min_anchors: 4,
-            max_jump: 1500,
-            max_overhang: 1500,
+            max_jump: 3000,
+            max_overhang: 1000,
             overhang_ratio: 0.8,
+            diag_eps: 500,
             min_overlap: 1000,
-            max_divergence: 0.10,
+            max_divergence: 0.15,
+            gap_fuzz: 1000,
             min_coverage: 3,
-            polish_iters: 1,
+            polish_iters: 2,
+            min_rq: 0.0,
             meta: false,
             rna: false,
             keep_haplotypes: false,
@@ -106,39 +121,39 @@ impl Params {
         };
         match rt {
             ReadType::NanoRaw => {
-                p.k = 15;
                 p.max_divergence = 0.15;
-                p.polish_iters = 2;
-            }
-            ReadType::NanoCorr => {
-                p.k = 17;
-                p.max_divergence = 0.05;
-                p.polish_iters = 1;
-            }
-            ReadType::NanoHq => {
-                p.k = 17;
-                p.max_divergence = 0.06;
-                p.polish_iters = 1;
             }
             ReadType::PacbioRaw => {
-                p.k = 15;
                 p.max_divergence = 0.13;
-                p.polish_iters = 2;
             }
-            ReadType::PacbioCorr => {
+            ReadType::NanoCorr | ReadType::NanoHq | ReadType::PacbioCorr => {
                 p.k = 17;
-                p.max_divergence = 0.04;
-                p.polish_iters = 1;
+                p.w = 10;
+                p.polish_k = 15;
+                p.polish_w = 5;
+                p.max_overhang = 500;
+                p.diag_eps = 200;
+                p.max_divergence = if rt == ReadType::PacbioCorr { 0.04 } else { 0.06 };
+                p.gap_fuzz = 200;
+                p.min_anchors = 8;
+                p.polish_iters = 2;
             }
             ReadType::PacbioHifi => {
                 p.k = 19;
-                p.w = 10;
-                p.max_divergence = 0.03;
+                p.w = 15;
+                p.polish_k = 17;
+                p.polish_w = 8;
+                p.max_overhang = 300;
+                p.diag_eps = 100;
+                p.max_jump = 5000;
                 p.min_overlap = 1000;
-                // One pass cleans up approximate overlap-layout junctions even
-                // though HiFi bases themselves are accurate; without it contigs
-                // run ~10% long and downstream SNP calling/phasing is degraded.
-                p.polish_iters = 1;
+                p.max_divergence = 0.03;
+                p.gap_fuzz = 100;
+                p.min_anchors = 10;
+                // Two pileup rounds: the layout is a mosaic of single-read
+                // segments, so consensus is what makes the contigs accurate.
+                p.polish_iters = 2;
+                p.min_rq = 0.99;
             }
         }
         p

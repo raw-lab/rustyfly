@@ -12,7 +12,7 @@ pub const BANNER: &str = r#"
 
 /// One-line description shown under the banner.
 pub const TAGLINE: &str =
-    "RustyFly — pure-Rust long-read metagenomic & metatranscriptomic assembler + strain phaser";
+    "RustyFly — pure-Rust long-read assembler (isolates, metagenomes, metatranscriptomes) + strain phaser";
 
 /// Print the banner and tagline to stderr (so stdout stays clean for data).
 pub fn eprint_banner() {

@@ -241,6 +241,7 @@ fn synthetic_reads() -> Vec<Record> {
             reads.push(Record {
                 id: format!("{tag}_{r}"),
                 seq,
+                qual: Vec::new(),
             });
         }
     };
@@ -282,6 +283,7 @@ fn synthetic_strain_reads() -> Vec<Record> {
             reads.push(Record {
                 id: format!("{tag}_{r}"),
                 seq,
+                qual: Vec::new(),
             });
         }
     };

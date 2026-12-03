@@ -7,7 +7,7 @@ mod doctor;
 use cli::{Command, RunArgs};
 use rustyfly_core::assembly::assemble;
 use rustyfly_core::phase::{phase_assembly, strains_to_fasta};
-use rustyfly_core::seq::read_all_paths;
+use rustyfly_core::seq::{read_all_paths_filtered, ReadFilter};
 use rustyfly_core::stats::{assembly_info, assembly_to_fasta};
 use std::path::Path;
 use std::process::exit;
@@ -74,11 +74,28 @@ fn run_assemble(run: &RunArgs, do_phase: bool) -> Result<(), String> {
 
     // Load reads.
     eprintln!("[1/2] loading reads");
-    let reads = read_all_paths(&run.inputs).map_err(|e| e.to_string())?;
+    let filter = ReadFilter {
+        min_rq: run.params.min_rq,
+        min_len: 1,
+    };
+    let (reads, n_filtered) =
+        read_all_paths_filtered(&run.inputs, filter).map_err(|e| e.to_string())?;
+    if n_filtered > 0 {
+        eprintln!(
+            "      - {n_filtered} record(s) skipped (rq < {:.3})",
+            run.params.min_rq
+        );
+    }
 
     // Assemble with a stderr progress logger.
     eprintln!("[2/2] assembling");
-    let logger = |msg: &str| eprintln!("      - {msg}");
+    let logger = |msg: &str| {
+        eprintln!(
+            "      - [{:7.1}s {:>6}] {msg}",
+            t0.elapsed().as_secs_f64(),
+            peak_rss()
+        )
+    };
     let (asm, stats) = assemble(&reads, &run.params, &logger).map_err(|e| e.to_string())?;
 
     // Write core outputs.
@@ -129,4 +146,18 @@ fn mode_label(run: &RunArgs) -> &'static str {
 /// Write a string to a file with a contextual error message.
 fn write_file(path: &Path, contents: String) -> Result<(), String> {
     std::fs::write(path, contents).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// Peak resident memory so far (Linux `VmHWM`), formatted for the log.
+fn peak_rss() -> String {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|st| {
+            st.lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|kb| kb.parse::<u64>().ok())
+        })
+        .map(|kb| format!("{}MB", kb / 1024))
+        .unwrap_or_default()
 }

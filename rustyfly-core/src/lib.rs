@@ -11,6 +11,7 @@
 //! 3. [`overlap`]    – minimizer index, colinear-chaining dynamic program, overlap classification.
 //! 4. [`align`]      – banded edit-distance / alignment for divergence refinement and consensus.
 //! 5. [`graph`]      – string/overlap graph, containment removal, transitive reduction, tip/bubble cleanup, unitigs, GFA.
+//!    [`bridge`]     – read bridging between contig ends (gap closing, circularization).
 //! 6. [`consensus`]  – pileup partial-order-style majority consensus polishing.
 //! 7. [`repeat`]     – coverage-based multiplicity, repeat tagging, circularity detection.
 //! 8. [`meta`]       – metagenomic uneven-coverage and metatranscriptomic (RNA) handling.
@@ -24,6 +25,7 @@
 
 pub mod align;
 pub mod assembly;
+pub mod bridge;
 pub mod config;
 pub mod consensus;
 pub mod graph;

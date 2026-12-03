@@ -101,6 +101,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     let mut rna = false;
     let mut keep_haps = false;
     let mut min_af: f32 = 0.2;
+    let mut min_rq: Option<f32> = None;
 
     let mut i = 0usize;
     while i < rest.len() {
@@ -188,6 +189,15 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                     .map_err(|_| "invalid --min-allele-freq".to_string())?;
                 i += 1;
             }
+            "--min-rq" => {
+                i += 1;
+                min_rq = Some(
+                    req(rest, i, a)?
+                        .parse()
+                        .map_err(|_| "invalid --min-rq".to_string())?,
+                );
+                i += 1;
+            }
             "--meta" => {
                 meta = true;
                 i += 1;
@@ -247,6 +257,12 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     if let Some(md) = max_div {
         params.max_divergence = md;
     }
+    if let Some(q) = min_rq {
+        if !(0.0..=1.0).contains(&q) {
+            return Err("--min-rq must be in 0..=1".into());
+        }
+        params.min_rq = q;
+    }
 
     let run = Box::new(RunArgs {
         inputs,
@@ -294,7 +310,8 @@ READ TYPE (exactly one required):
   --pacbio-raw   FILE...   PacBio CLR raw reads          (~13% error)
   --pacbio-hifi  FILE...   PacBio HiFi / CCS reads       (<1% error)
   --pacbio-corr  FILE...   PacBio error-corrected reads  (~2% error)
-                 (FASTA or FASTQ, optionally .gz; multiple files allowed)
+                 (FASTA/FASTQ, optionally .gz, or PacBio/ONT unaligned BAM;
+                  multiple files allowed)
 
 OUTPUT:
   -o, --out-dir DIR        Output directory (created if absent). Produces:
@@ -309,6 +326,8 @@ COMMON OPTIONS:
   -m, --min-overlap N      Minimum overlap length in bp (default per read type).
   -k, --kmer N             Minimizer k (5..=31; default per read type).
   -i, --iterations N       Consensus polishing rounds (default per read type).
+      --min-rq F           Minimum PacBio rq (predicted accuracy) for BAM input
+                           (default 0.99 for --pacbio-hifi, otherwise none).
       --min-coverage N     Minimum contig depth to keep (default per read type).
       --max-divergence F   Max overlap divergence accepted (0..1).
       --meta               Metagenomic mode (uneven coverage, keep low-depth).
@@ -327,8 +346,8 @@ EXAMPLES:
   # 2) Nanopore R10 (high-quality) single isolate, ~5 Mb
   rustyfly --nano-hq ont_q20.fq -o asm_hq -g 5m -t 8
 
-  # 3) PacBio HiFi metagenome (no polishing needed for HiFi)
-  rustyfly --pacbio-hifi hifi.fastq.gz -o asm_hifi --meta -g 120m -t 16
+  # 3) PacBio HiFi isolate straight from the instrument BAM (rq >= 0.99 kept)
+  rustyfly --pacbio-hifi m64004.hifi_reads.bam -o asm_hifi -g 5m -t 16
 
   # 4) PacBio CLR raw reads with a larger minimum overlap
   rustyfly --pacbio-raw clr.fasta -o asm_clr -g 8m -m 3000 -t 8

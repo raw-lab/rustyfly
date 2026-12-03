@@ -1,45 +1,37 @@
 //! Assembly (string / overlap) graph construction and simplification.
 //!
 //! Each read contributes two oriented vertices (forward / reverse). Dovetail
-//! overlaps become directed edges carrying the length of new sequence they add.
-//! The graph is then simplified following the classic Myers string-graph recipe:
-//! contained-read removal → transitive reduction → tip trimming → simple bubble
-//! popping → unitig (non-branching path) contraction. Output is a set of contigs
-//! plus a GFA description of their connectivity.
+//! overlaps become directed arcs whose *length* is the exact offset of the
+//! successor's start inside the predecessor, measured from a shared k-mer
+//! anchor, so a unitig's sequence is the concatenation of read prefixes with no
+//! duplicated or missing bases at the junctions. The graph is simplified with
+//! the classic recipe (contained-read removal, Myers transitive reduction, tip
+//! cutting, bubble popping, short-overlap pruning at branches, internal-read
+//! cutting) and contracted into unitigs; a unitig whose walk returns to its
+//! first read is emitted as a closed circular contig.
 
 use crate::config::Params;
 use crate::overlap::Overlap;
 use crate::seq::{revcomp, Record};
 
 /// Vertex id: `read_index * 2 + orientation` (0 = forward, 1 = reverse).
-type Vid = u32;
+pub type Vid = u32;
 
 #[inline]
-fn vid(read: u32, fwd: bool) -> Vid {
+pub(crate) fn vid(read: u32, fwd: bool) -> Vid {
     read * 2 + if fwd { 0 } else { 1 }
 }
 #[inline]
-fn flip(v: Vid) -> Vid {
+pub(crate) fn flip(v: Vid) -> Vid {
     v ^ 1
 }
 #[inline]
-fn read_of(v: Vid) -> u32 {
+pub(crate) fn read_of(v: Vid) -> u32 {
     v >> 1
 }
 #[inline]
-fn is_fwd(v: Vid) -> bool {
+pub(crate) fn is_fwd(v: Vid) -> bool {
     v & 1 == 0
-}
-
-/// Directed edge in the oriented overlap graph.
-#[derive(Clone, Copy, Debug)]
-struct Edge {
-    /// Destination vertex.
-    to: Vid,
-    /// Overlap length (bp) on the destination read in its laid orientation.
-    ov_len: u32,
-    /// New sequence (bp) the destination contributes past the overlap.
-    ext_len: u32,
 }
 
 /// A finished contig / unitig.
@@ -49,19 +41,19 @@ pub struct Contig {
     pub name: String,
     /// Assembled sequence (uppercase ACGTN).
     pub seq: Vec<u8>,
-    /// Reads laid into this contig (indices into the read array).
+    /// Reads assigned to this contig (layout reads, replaced by all placed
+    /// reads after polishing).
     pub reads: Vec<u32>,
     /// Whether the contig closes into a circle.
     pub circular: bool,
-    /// Estimated read coverage (filled later by [`crate::repeat`]).
+    /// Estimated read coverage.
     pub coverage: f64,
     /// Estimated copy number / multiplicity.
     pub multiplicity: u32,
     /// Whether the contig is flagged as a collapsed repeat.
     pub is_repeat: bool,
-    /// Oriented vertex path through the graph (retained for provenance).
-    #[allow(dead_code)]
-    path: Vec<Vid>,
+    /// Oriented vertex path through the read graph.
+    pub path: Vec<Vid>,
 }
 
 /// A link between two contigs in the assembly graph (for GFA).
@@ -80,509 +72,799 @@ pub struct Assembly {
     pub links: Vec<Link>,
 }
 
-/// Overlap classification result.
-enum Classify {
-    Internal,
-    QueryContained,
-    TargetContained,
-    /// (`from`, `to`, `ov_len`) — `from` precedes `to` in layout.
-    Arc(Vid, Vid, u32),
+/// Directed arc `v -> w`: `w` starts `len` bases into `v`; they share `ol` bases.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Arc {
+    pub v: Vid,
+    pub w: Vid,
+    pub len: u32,
+    pub ol: u32,
+    pub del: bool,
 }
 
-/// Decide what an overlap means geometrically (containment vs dovetail), using
-/// the same overhang logic as established OLC assemblers, generalised to both
-/// strands.
-fn classify(o: &Overlap, p: &Params) -> Classify {
-    let q5 = o.q_start;
-    let q3 = o.q_len - o.q_end;
-    // Effective target 5'/3' overhangs in the alignment frame.
-    let (tl5, tl3) = if o.same_strand {
-        (o.t_start, o.t_len - o.t_end)
-    } else {
-        (o.t_len - o.t_end, o.t_start)
-    };
-    let ext5 = q5.min(tl5);
-    let ext3 = q3.min(tl3);
-    let ovlp = o.mean_span();
-    let extended = ovlp + ext5 + ext3;
-
-    if ext5 > p.max_overhang
-        || ext3 > p.max_overhang
-        || (ovlp as f32) < (extended as f32) * (1.0 - p.overhang_ratio)
-    {
-        return Classify::Internal;
-    }
-    if q5 <= tl5 && q3 <= tl3 {
-        return Classify::QueryContained;
-    }
-    if q5 >= tl5 && q3 >= tl3 {
-        return Classify::TargetContained;
-    }
-    let t_orient = o.same_strand; // forward if same strand
-    if q5 > tl5 {
-        // q is on the left; layout q(fwd) -> t(orient).
-        let to = vid(o.t, t_orient);
-        Classify::Arc(vid(o.q, true), to, o.t_span())
-    } else {
-        // t is on the left; layout t(orient) -> q(fwd).
-        let from = vid(o.t, t_orient);
-        Classify::Arc(from, vid(o.q, true), o.q_span())
-    }
+/// Oriented-read string graph.
+pub(crate) struct StringGraph {
+    /// Optional directory for per-stage debug snapshots.
+    pub debug_dir: Option<String>,
+    /// Read names (debug output only).
+    pub names: Vec<String>,
+    /// For contained reads, one read that contains them.
+    pub contained_by: Vec<u32>,
+    pub read_len: Vec<u32>,
+    /// Reads removed from the graph (contained, tips, bubbles).
+    pub read_del: Vec<bool>,
+    /// Arcs sorted by `(v, len)`.
+    pub arcs: Vec<Arc>,
+    /// Per vertex: start offset into `arcs` (length `n_vtx + 1`).
+    idx: Vec<u32>,
 }
 
-/// Build, simplify, and lay out the assembly graph.
-pub fn assemble_graph(reads: &[Record], overlaps: &[Overlap], p: &Params) -> Assembly {
-    let n = reads.len();
-    let nv = 2 * n;
-
-    // ---- 1. Containment removal -----------------------------------------
-    let mut contained = vec![false; n];
-    let mut arcs: Vec<(Vid, Vid, u32)> = Vec::new();
-    for o in overlaps {
-        match classify(o, p) {
-            Classify::Internal => {}
-            Classify::QueryContained => contained[o.q as usize] = true,
-            Classify::TargetContained => contained[o.t as usize] = true,
-            Classify::Arc(from, to, ov) => arcs.push((from, to, ov)),
-        }
-    }
-
-    // ---- 2. Build oriented adjacency over non-contained reads -----------
-    let mut g: Vec<Vec<Edge>> = vec![Vec::new(); nv];
-    let add_edge = |g: &mut Vec<Vec<Edge>>, from: Vid, to: Vid, ov: u32, reads: &[Record]| {
-        let dst_len = reads[read_of(to) as usize].seq.len() as u32;
-        let ext = dst_len.saturating_sub(ov);
-        g[from as usize].push(Edge { to, ov_len: ov, ext_len: ext });
-    };
-    for &(from, to, ov) in &arcs {
-        if contained[read_of(from) as usize] || contained[read_of(to) as usize] {
-            continue;
-        }
-        // Primary edge and its reverse-complement twin.
-        add_edge(&mut g, from, to, ov, reads);
-        add_edge(&mut g, flip(to), flip(from), ov, reads);
-    }
-
-    // De-duplicate parallel edges, keeping the longest overlap.
-    for adj in g.iter_mut() {
-        adj.sort_by(|a, b| a.to.cmp(&b.to).then(b.ov_len.cmp(&a.ov_len)));
-        adj.dedup_by(|a, b| a.to == b.to);
-    }
-
-    // ---- 3. Myers transitive reduction ----------------------------------
-    let fuzz = transitive_fuzz(p);
-    transitive_reduction(&mut g, fuzz);
-
-    // ---- 4. Tip trimming -------------------------------------------------
-    let tip_len = if p.rna { 0 } else { p.min_overlap as u32 * 4 };
-    if tip_len > 0 {
-        trim_tips(&mut g, reads, tip_len);
-    }
-
-    // ---- 5. Simple bubble popping ---------------------------------------
-    if !p.keep_haplotypes {
-        pop_bubbles(&mut g, reads);
-    }
-
-    // ---- 6. Unitig generation -------------------------------------------
-    generate_unitigs(&g, reads, &contained, p)
+/// End type of a unitig walk (miniasm nomenclature).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum End {
+    Mergeable,
+    Tip,
+    MultiOut,
+    MultiNei,
 }
 
-/// Indel slop allowed when judging transitive triangles.
-fn transitive_fuzz(p: &Params) -> u32 {
-    // Scale with both overlap length and error tolerance.
-    let base = (p.min_overlap as f32 * p.max_divergence).max(50.0);
-    base as u32 + 100
+#[derive(Clone, Copy, Default)]
+struct BubInfo {
+    s: bool,
+    c: u32,
+    d: u32,
+    dmax: u32,
+    p: Vid,
+    r: u32,
 }
 
-/// Myers (2005) transitive reduction over the oriented graph.
-fn transitive_reduction(g: &mut Vec<Vec<Edge>>, fuzz: u32) {
-    const VACANT: u8 = 0;
-    const INPLAY: u8 = 1;
-    const ELIMINATED: u8 = 2;
-    let nv = g.len();
-    let mut mark = vec![VACANT; nv];
-    // Per-edge removal flags.
-    let mut remove: Vec<Vec<bool>> = g.iter().map(|a| vec![false; a.len()]).collect();
-
-    for v in 0..nv {
-        if g[v].is_empty() {
-            continue;
-        }
-        // Order this vertex's edges by extension length ascending.
-        let mut order: Vec<usize> = (0..g[v].len()).collect();
-        order.sort_by_key(|&i| g[v][i].ext_len);
-        for &i in &order {
-            mark[g[v][i].to as usize] = INPLAY;
-        }
-        let longest = g[v][*order.last().unwrap()].ext_len + fuzz;
-
-        for &i in &order {
-            let w = g[v][i].to as usize;
-            if mark[w] != INPLAY {
+impl StringGraph {
+    /// Build the graph from overlaps: mark contained reads, add every dovetail
+    /// as an arc pair (arc + reverse-complement twin), drop contained reads.
+    pub fn from_overlaps(reads: &[Record], overlaps: &[Overlap]) -> Self {
+        let n = reads.len();
+        let read_len: Vec<u32> = reads.iter().map(|r| r.seq.len() as u32).collect();
+        let mut contained = vec![false; n];
+        let mut contained_by = vec![u32::MAX; n];
+        let mut arcs: Vec<Arc> = Vec::with_capacity(overlaps.len() * 2);
+        for o in overlaps {
+            let (ql, tl) = (o.q_len, o.t_len);
+            let (qs, qe, ts, te) = (o.q_start, o.q_end, o.t_start, o.t_end);
+            if qs <= ts && ql - qe <= tl - te {
+                contained[o.q as usize] = true;
+                contained_by[o.q as usize] = o.t;
                 continue;
             }
-            let base = g[v][i].ext_len;
-            // Examine w's out-edges in ascending extension order.
-            let mut worder: Vec<usize> = (0..g[w].len()).collect();
-            worder.sort_by_key(|&j| g[w][j].ext_len);
-            for &j in &worder {
-                if base + g[w][j].ext_len > longest {
+            if qs >= ts && ql - qe >= tl - te {
+                contained[o.t as usize] = true;
+                contained_by[o.t as usize] = o.q;
+                continue;
+            }
+            let tv = vid(o.t, !o.rev);
+            let (fq, ft) = (o.first.0 as i64, o.first.1 as i64);
+            let (lq, lt) = (o.last.0 as i64, o.last.1 as i64);
+            let (qli, tli) = (ql as i64, tl as i64);
+            if qs > ts {
+                // q precedes t.
+                let l1 = fq - ft;
+                let l2 = tli - qli + lq - lt;
+                if l1 > 0 && l1 < qli && l2 > 0 && l2 < tli {
+                    arcs.push(Arc {
+                        v: vid(o.q, true),
+                        w: tv,
+                        len: l1 as u32,
+                        ol: (qli - l1) as u32,
+                        del: false,
+                    });
+                    arcs.push(Arc {
+                        v: flip(tv),
+                        w: vid(o.q, false),
+                        len: l2 as u32,
+                        ol: (tli - l2) as u32,
+                        del: false,
+                    });
+                }
+            } else {
+                // t precedes q.
+                let l1 = ft - fq;
+                let l2 = qli - tli + lt - lq;
+                if l1 > 0 && l1 < tli && l2 > 0 && l2 < qli {
+                    arcs.push(Arc {
+                        v: tv,
+                        w: vid(o.q, true),
+                        len: l1 as u32,
+                        ol: (tli - l1) as u32,
+                        del: false,
+                    });
+                    arcs.push(Arc {
+                        v: vid(o.q, false),
+                        w: flip(tv),
+                        len: l2 as u32,
+                        ol: (qli - l2) as u32,
+                        del: false,
+                    });
+                }
+            }
+        }
+        let mut g = StringGraph {
+            debug_dir: None,
+            names: reads.iter().map(|r| r.id.clone()).collect(),
+            contained_by,
+            read_len,
+            read_del: contained,
+            arcs,
+            idx: Vec::new(),
+        };
+        g.cleanup();
+        g
+    }
+
+    /// Write live arcs and deleted reads to `<debug_dir>/<tag>.tsv`.
+    pub fn snapshot(&self, tag: &str) {
+        let dir = match &self.debug_dir {
+            Some(d) => d,
+            None => return,
+        };
+        let _ = std::fs::create_dir_all(dir);
+        let mut s = String::new();
+        for a in &self.arcs {
+            if a.del {
+                continue;
+            }
+            s.push_str(&format!(
+                "A\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                self.names[read_of(a.v) as usize],
+                if is_fwd(a.v) { '+' } else { '-' },
+                self.names[read_of(a.w) as usize],
+                if is_fwd(a.w) { '+' } else { '-' },
+                a.len,
+                a.ol
+            ));
+        }
+        for (r, &d) in self.read_del.iter().enumerate() {
+            if d {
+                let by = self.contained_by[r];
+                s.push_str(&format!(
+                    "D\t{}\t{}\n",
+                    self.names[r],
+                    if by == u32::MAX { "-".to_string() } else { self.names[by as usize].clone() }
+                ));
+            }
+        }
+        let _ = std::fs::write(format!("{dir}/{tag}.tsv"), s);
+    }
+
+    #[inline]
+    fn n_vtx(&self) -> usize {
+        self.read_len.len() * 2
+    }
+
+    /// Arc index range of a vertex.
+    #[inline]
+    fn range(&self, v: Vid) -> std::ops::Range<usize> {
+        self.idx[v as usize] as usize..self.idx[v as usize + 1] as usize
+    }
+
+    /// Live out-arcs of `v`.
+    pub fn out(&self, v: Vid) -> impl Iterator<Item = &Arc> {
+        self.arcs[self.range(v)].iter().filter(|a| !a.del)
+    }
+
+    /// Number of live out-arcs.
+    #[inline]
+    pub fn out_n(&self, v: Vid) -> usize {
+        self.out(v).count()
+    }
+
+    /// Number of live in-arcs (via the reverse-complement twin relation).
+    #[inline]
+    pub fn in_n(&self, v: Vid) -> usize {
+        self.out_n(flip(v))
+    }
+
+    /// Drop deleted arcs and arcs touching deleted reads; dedupe parallel arcs
+    /// (keeping the longest overlap); re-sort and re-index.
+    pub fn cleanup(&mut self) {
+        let del = &self.read_del;
+        self.arcs
+            .retain(|a| !a.del && !del[read_of(a.v) as usize] && !del[read_of(a.w) as usize]);
+        // Dedupe (v, w): keep the arc with the largest overlap.
+        self.arcs
+            .sort_unstable_by(|a, b| a.v.cmp(&b.v).then(a.w.cmp(&b.w)).then(b.ol.cmp(&a.ol)));
+        self.arcs.dedup_by(|a, b| a.v == b.v && a.w == b.w);
+        self.arcs
+            .sort_unstable_by(|a, b| a.v.cmp(&b.v).then(a.len.cmp(&b.len)).then(a.w.cmp(&b.w)));
+        let nv = self.n_vtx();
+        let mut idx = vec![0u32; nv + 1];
+        for a in &self.arcs {
+            idx[a.v as usize + 1] += 1;
+        }
+        for i in 0..nv {
+            idx[i + 1] += idx[i];
+        }
+        self.idx = idx;
+    }
+
+    /// Delete any arc whose reverse-complement twin is missing or deleted.
+    pub fn symm(&mut self) -> usize {
+        let mut kill = Vec::new();
+        for i in 0..self.arcs.len() {
+            let a = self.arcs[i];
+            if a.del {
+                continue;
+            }
+            let tv = flip(a.w);
+            let want = flip(a.v);
+            let ok = self.arcs[self.range(tv)].iter().any(|b| !b.del && b.w == want);
+            if !ok {
+                kill.push(i);
+            }
+        }
+        for &i in &kill {
+            self.arcs[i].del = true;
+        }
+        kill.len()
+    }
+
+    /// Mark a read (both orientations, all arcs) deleted.
+    fn del_read(&mut self, r: u32) {
+        self.read_del[r as usize] = true;
+        for v in [vid(r, true), vid(r, false)] {
+            for i in self.range(v) {
+                self.arcs[i].del = true;
+            }
+            // In-arcs of v are the twins of out-arcs of flip(v): delete them too.
+            let fv = flip(v);
+            let targets: Vec<Vid> = self.arcs[self.range(fv)].iter().map(|a| a.w).collect();
+            for t in targets {
+                let src = flip(t);
+                for i in self.range(src) {
+                    if self.arcs[i].w == v {
+                        self.arcs[i].del = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Myers (2005) transitive reduction with indel fuzz.
+    pub fn transitive_reduction(&mut self, fuzz: u32) -> usize {
+        const VACANT: u8 = 0;
+        const INPLAY: u8 = 1;
+        const ELIMINATED: u8 = 2;
+        let nv = self.n_vtx();
+        let mut mark = vec![VACANT; nv];
+        let mut reduce = vec![false; self.arcs.len()];
+        for v in 0..nv as Vid {
+            let rv = self.range(v);
+            if rv.is_empty() {
+                continue;
+            }
+            let live: Vec<usize> = rv.clone().filter(|&i| !self.arcs[i].del).collect();
+            if live.is_empty() {
+                continue;
+            }
+            for &i in &live {
+                mark[self.arcs[i].w as usize] = INPLAY;
+            }
+            let longest = self.arcs[*live.last().unwrap()].len + fuzz;
+            for &i in &live {
+                let a = self.arcs[i];
+                if mark[a.w as usize] != INPLAY {
+                    continue;
+                }
+                for j in self.range(a.w) {
+                    let b = self.arcs[j];
+                    if b.del {
+                        continue;
+                    }
+                    if a.len + b.len > longest {
+                        break;
+                    }
+                    if mark[b.w as usize] != VACANT {
+                        mark[b.w as usize] = ELIMINATED;
+                    }
+                }
+            }
+            for &i in &live {
+                let w = self.arcs[i].w as usize;
+                if mark[w] == ELIMINATED {
+                    reduce[i] = true;
+                }
+                mark[w] = VACANT;
+            }
+        }
+        let mut n = 0;
+        for (i, r) in reduce.into_iter().enumerate() {
+            if r {
+                self.arcs[i].del = true;
+                n += 1;
+            }
+        }
+        if n > 0 {
+            self.symm();
+            self.cleanup();
+        }
+        n
+    }
+
+    /// Classify the far side of `v`: is there exactly one successor which has
+    /// exactly one predecessor?
+    fn next_end(&self, v: Vid) -> (End, Vid) {
+        let mut it = self.out(v);
+        let first = match it.next() {
+            None => return (End::Tip, 0),
+            Some(a) => a.w,
+        };
+        if it.next().is_some() {
+            return (End::MultiOut, 0);
+        }
+        if self.in_n(first) != 1 {
+            return (End::MultiNei, first);
+        }
+        (End::Mergeable, first)
+    }
+
+    /// Walk forward from `v` along unambiguous arcs for at most `max_ext` steps.
+    fn extend(&self, v: Vid, max_ext: usize, path: &mut Vec<Vid>) -> End {
+        path.clear();
+        path.push(v);
+        let mut cur = v;
+        let mut left = max_ext;
+        loop {
+            let (end, w) = self.next_end(cur);
+            if end != End::Mergeable {
+                return end;
+            }
+            if w == v {
+                return End::Mergeable; // closed loop: not a tip
+            }
+            path.push(w);
+            cur = w;
+            left = left.saturating_sub(1);
+            if left == 0 {
+                return End::Mergeable;
+            }
+        }
+    }
+
+    /// Remove short dead-end paths (at most `max_ext` reads).
+    pub fn cut_tips(&mut self, max_ext: usize) -> usize {
+        let mut cnt = 0;
+        let mut path = Vec::new();
+        for v in 0..self.n_vtx() as Vid {
+            if self.read_del[read_of(v) as usize] {
+                continue;
+            }
+            if self.in_n(v) != 0 {
+                continue;
+            }
+            if self.extend(v, max_ext, &mut path) == End::Mergeable {
+                continue;
+            }
+            for &x in &path.clone() {
+                self.del_read(read_of(x));
+            }
+            cnt += 1;
+        }
+        if cnt > 0 {
+            self.cleanup();
+        }
+        cnt
+    }
+
+    /// Remove short unitigs bridging two branching vertices (repeat-induced
+    /// false joins).
+    pub fn cut_internal(&mut self, max_ext: usize) -> usize {
+        let mut cnt = 0;
+        let mut path = Vec::new();
+        for v in 0..self.n_vtx() as Vid {
+            if self.read_del[read_of(v) as usize] {
+                continue;
+            }
+            // v's predecessor side must be a branching neighbour.
+            let (end_in, _) = self.next_end(flip(v));
+            if end_in != End::MultiNei {
+                continue;
+            }
+            if self.extend(v, max_ext, &mut path) != End::MultiNei {
+                continue;
+            }
+            for &x in &path.clone() {
+                self.del_read(read_of(x));
+            }
+            cnt += 1;
+        }
+        if cnt > 0 {
+            self.cleanup();
+        }
+        cnt
+    }
+
+    /// At branching vertices drop arcs whose overlap is much shorter than the
+    /// best one (repeat-induced false overlaps are bounded by repeat length).
+    pub fn del_short(&mut self, ratio: f32) -> usize {
+        let mut n = 0;
+        for v in 0..self.n_vtx() as Vid {
+            let live: Vec<usize> = self.range(v).filter(|&i| !self.arcs[i].del).collect();
+            if live.len() < 2 {
+                continue;
+            }
+            let best = live.iter().map(|&i| self.arcs[i].ol).max().unwrap();
+            let thres = (best as f32 * ratio + 0.499) as u32;
+            for &i in &live {
+                if self.arcs[i].ol < thres {
+                    self.arcs[i].del = true;
+                    n += 1;
+                }
+            }
+        }
+        if n > 0 {
+            self.symm();
+            self.cleanup();
+        }
+        n
+    }
+
+    /// Pop bubbles reachable within `max_dist` bases, keeping the path through
+    /// the most reads (miniasm's topological sweep).
+    pub fn pop_bubbles(&mut self, max_dist: u32) -> usize {
+        let nv = self.n_vtx();
+        let mut info = vec![BubInfo::default(); nv];
+        let mut n_pop = 0;
+        for v in 0..nv as Vid {
+            if self.read_del[read_of(v) as usize] || self.out_n(v) < 2 {
+                continue;
+            }
+            if self.bub_pop1(v, max_dist, &mut info) {
+                n_pop += 1;
+            }
+        }
+        if n_pop > 0 {
+            self.symm();
+            self.cleanup();
+            // Reads left without any arc after popping are bubble debris.
+            for r in 0..self.read_len.len() as u32 {
+                if !self.read_del[r as usize]
+                    && self.out_n(vid(r, true)) == 0
+                    && self.out_n(vid(r, false)) == 0
+                {
+                    self.read_del[r as usize] = true;
+                }
+            }
+            self.cleanup();
+        }
+        n_pop
+    }
+
+    fn bub_pop1(&mut self, v0: Vid, max_dist: u32, info: &mut [BubInfo]) -> bool {
+        let mut stack: Vec<Vid> = vec![v0];
+        let mut visited: Vec<Vid> = vec![v0];
+        let mut traversed: Vec<usize> = Vec::new();
+        info[v0 as usize] = BubInfo {
+            s: true,
+            c: 0,
+            d: 0,
+            dmax: 0,
+            p: v0,
+            r: 0,
+        };
+        let mut n_pending: i64 = 0;
+        let mut ok = false;
+        'sweep: loop {
+            let v = match stack.pop() {
+                Some(x) => x,
+                None => break,
+            };
+            let (d, c, dm) = (
+                info[v as usize].d,
+                info[v as usize].c,
+                info[v as usize].dmax,
+            );
+            let mut aborted = false;
+            for i in self.range(v) {
+                let a = self.arcs[i];
+                if a.del {
+                    continue;
+                }
+                let w = a.w;
+                if w == v0 {
+                    break 'sweep; // loop back to the source: not a bubble
+                }
+                traversed.push(i);
+                if d + a.len > max_dist {
+                    aborted = true;
                     break;
                 }
-                let x = g[w][j].to as usize;
-                if mark[x] == INPLAY {
-                    mark[x] = ELIMINATED;
-                }
-            }
-        }
-
-        for &i in &order {
-            let w = g[v][i].to as usize;
-            if mark[w] == ELIMINATED {
-                remove[v][i] = true;
-            }
-            mark[w] = VACANT;
-        }
-    }
-
-    // An edge is dropped if it OR its twin was marked. Find twins by matching
-    // flip(to) -> flip(v).
-    let drop_pair = |g: &Vec<Vec<Edge>>, v: usize, i: usize| -> Option<(usize, usize)> {
-        let e = g[v][i];
-        let tv = flip(e.to) as usize;
-        let want = flip(v as Vid);
-        g[tv]
-            .iter()
-            .position(|te| te.to == want)
-            .map(|ti| (tv, ti))
-    };
-
-    // Compute final survival set.
-    let mut survive: Vec<Vec<bool>> = g.iter().map(|a| vec![true; a.len()]).collect();
-    for v in 0..nv {
-        for i in 0..g[v].len() {
-            if remove[v][i] {
-                survive[v][i] = false;
-                if let Some((tv, ti)) = drop_pair(g, v, i) {
-                    survive[tv][ti] = false;
-                }
-            }
-        }
-    }
-
-    for v in 0..nv {
-        let adj = std::mem::take(&mut g[v]);
-        let keep = &survive[v];
-        g[v] = adj
-            .into_iter()
-            .enumerate()
-            .filter_map(|(i, e)| if keep[i] { Some(e) } else { None })
-            .collect();
-    }
-}
-
-/// In-degree of a vertex via the symmetric twin relation.
-#[inline]
-fn in_degree(g: &[Vec<Edge>], v: Vid) -> usize {
-    g[flip(v) as usize].len()
-}
-/// Out-degree of a vertex.
-#[inline]
-fn out_degree(g: &[Vec<Edge>], v: Vid) -> usize {
-    g[v as usize].len()
-}
-
-/// Remove short dead-end tips (paths that terminate without rejoining).
-fn trim_tips(g: &mut Vec<Vec<Edge>>, reads: &[Record], max_tip: u32) {
-    let mut to_cut: Vec<(Vid, usize)> = Vec::new();
-    for v in 0..g.len() as Vid {
-        // A tip starts at a vertex with no incoming edges and a single path out.
-        if in_degree(g, v) == 0 && out_degree(g, v) >= 1 {
-            // Measure the dead-end path length.
-            let mut len = reads[read_of(v) as usize].seq.len() as u32;
-            let mut cur = v;
-            let mut steps = 0;
-            while out_degree(g, cur) == 1 && steps < 16 {
-                let e = g[cur as usize][0];
-                len += e.ext_len;
-                if in_degree(g, e.to) > 1 {
-                    // Rejoins the graph: if the dangling stub is short, cut it.
-                    if len <= max_tip {
-                        to_cut.push((cur, 0));
+                let t = &mut info[w as usize];
+                if !t.s {
+                    visited.push(w);
+                    *t = BubInfo {
+                        s: true,
+                        c: c + 1,
+                        d: d + a.len,
+                        dmax: dm + a.len,
+                        p: v,
+                        r: 0,
+                    };
+                    t.r = self.in_n(w) as u32;
+                    n_pending += 1;
+                } else {
+                    if c + 1 > t.c {
+                        t.c = c + 1;
+                        t.p = v;
                     }
-                    break;
-                }
-                if out_degree(g, e.to) == 0 {
-                    // True dead end.
-                    if len <= max_tip {
-                        to_cut.push((v, usize::MAX)); // mark whole path
+                    if d + a.len < t.d {
+                        t.d = d + a.len;
                     }
-                    break;
-                }
-                cur = e.to;
-                steps += 1;
-            }
-        }
-    }
-    // Apply cuts conservatively: drop the first edge of flagged tips and their
-    // twins, plus isolate fully-dead short paths by clearing their out-edges.
-    for (v, which) in to_cut {
-        if which == usize::MAX {
-            // Clear the path's leading edge to detach it.
-            if !g[v as usize].is_empty() {
-                let e = g[v as usize][0];
-                clear_edge(g, v, e.to);
-            }
-        } else if which < g[v as usize].len() {
-            let e = g[v as usize][which];
-            clear_edge(g, v, e.to);
-        }
-    }
-}
-
-/// Remove the directed edge `from -> to` and its twin if present.
-fn clear_edge(g: &mut Vec<Vec<Edge>>, from: Vid, to: Vid) {
-    if let Some(pos) = g[from as usize].iter().position(|e| e.to == to) {
-        g[from as usize].remove(pos);
-    }
-    let tf = flip(to);
-    let tt = flip(from);
-    if let Some(pos) = g[tf as usize].iter().position(|e| e.to == tt) {
-        g[tf as usize].remove(pos);
-    }
-}
-
-/// Pop simple bubbles: where a vertex has two out-edges that reconverge at a
-/// common vertex one step later, keep the higher-overlap branch.
-fn pop_bubbles(g: &mut Vec<Vec<Edge>>, _reads: &[Record]) {
-    let nv = g.len();
-    let mut to_remove: Vec<(Vid, Vid)> = Vec::new();
-    for v in 0..nv as Vid {
-        if out_degree(g, v) < 2 {
-            continue;
-        }
-        // Collect (branch_mid, reconverge, ov) triples.
-        let outs: Vec<Edge> = g[v as usize].clone();
-        // Map reconvergence vertex -> list of (mid, ov_of_first_edge).
-        use std::collections::HashMap;
-        let mut targets: HashMap<Vid, Vec<(Vid, u32)>> = HashMap::new();
-        for e in &outs {
-            let mid = e.to;
-            if out_degree(g, mid) == 1 && in_degree(g, mid) == 1 {
-                let nxt = g[mid as usize][0].to;
-                targets.entry(nxt).or_default().push((mid, e.ov_len));
-            }
-        }
-        for (_end, mids) in targets {
-            if mids.len() >= 2 {
-                // Keep the branch whose first edge has the longest overlap.
-                let best = mids
-                    .iter()
-                    .max_by_key(|(_, ov)| *ov)
-                    .map(|(m, _)| *m)
-                    .unwrap();
-                for (m, _) in &mids {
-                    if *m != best {
-                        to_remove.push((v, *m));
+                    if dm + a.len > t.dmax {
+                        t.dmax = dm + a.len;
                     }
                 }
+                let t = &mut info[w as usize];
+                t.r = t.r.saturating_sub(1);
+                if t.r == 0 {
+                    if self.out_n(w) == 0 {
+                        aborted = true; // reached a dead end
+                        break;
+                    }
+                    stack.push(w);
+                    n_pending -= 1;
+                }
             }
-        }
-    }
-    for (v, mid) in to_remove {
-        clear_edge(g, v, mid);
-    }
-}
-
-/// Contract maximal non-branching paths into unitigs and emit the assembly.
-fn generate_unitigs(
-    g: &[Vec<Edge>],
-    reads: &[Record],
-    contained: &[bool],
-    p: &Params,
-) -> Assembly {
-    let nv = g.len();
-    let mut used = vec![false; nv];
-    let mut contigs: Vec<Contig> = Vec::new();
-    // Map a vertex to (contig_index, is_start_orientation).
-    let mut vertex_contig: Vec<Option<(usize, bool)>> = vec![None; nv];
-
-    // Helper: is vertex an internal (mid-path) node?
-    let is_internal = |v: Vid| -> bool {
-        if in_degree(g, v) != 1 {
-            return false;
-        }
-        // unique predecessor p; v internal iff out_degree(p)==1.
-        let fv = flip(v);
-        if g[fv as usize].len() != 1 {
-            return false;
-        }
-        let x = g[fv as usize][0].to; // flip(v) -> x ; predecessor = flip(x)
-        let pred = flip(x);
-        out_degree(g, pred) == 1
-    };
-
-    // Build a contig from a starting vertex by walking forward.
-    let build_from = |start: Vid,
-                          used: &mut Vec<bool>,
-                          vertex_contig: &mut Vec<Option<(usize, bool)>>,
-                          contigs: &mut Vec<Contig>| {
-        let mut path = vec![start];
-        let mut cur = start;
-        while out_degree(g, cur) == 1 {
-            let e = g[cur as usize][0];
-            if in_degree(g, e.to) != 1 || used[e.to as usize] || e.to == start {
+            if aborted || stack.is_empty() {
                 break;
             }
-            path.push(e.to);
-            cur = e.to;
+            if stack.len() == 1 && n_pending == 0 {
+                // A genuine bubble's branches span the same stretch of genome;
+                // branches of very different length are a repeat tangle.
+                let t = &info[stack[0] as usize];
+                ok = t.dmax - t.d <= t.dmax / 10 + 1000;
+                break;
+            }
         }
-        // Build sequence and gather reads.
-        let mut seq: Vec<u8> = oriented_seq(reads, path[0]);
-        let mut members: Vec<u32> = vec![read_of(path[0])];
-        for w in 1..path.len() {
-            let from = path[w - 1];
-            let e = g[from as usize]
-                .iter()
-                .find(|e| e.to == path[w])
-                .copied()
-                .unwrap();
-            let s = oriented_seq(reads, path[w]);
-            let ov = (e.ov_len as usize).min(s.len());
-            seq.extend_from_slice(&s[ov..]);
-            members.push(read_of(path[w]));
+        if ok {
+            let sink = stack[0];
+            for &i in &traversed {
+                self.arcs[i].del = true;
+            }
+            let mut x = sink;
+            let mut guard = 0usize;
+            while x != v0 && guard <= visited.len() {
+                let u = info[x as usize].p;
+                for i in self.range(u) {
+                    if self.arcs[i].w == x {
+                        self.arcs[i].del = false;
+                    }
+                }
+                x = u;
+                guard += 1;
+            }
         }
-        // Circular detection: does the last vertex link back to the first?
-        let circular = g[cur as usize].iter().any(|e| e.to == start);
-
-        let idx = contigs.len();
-        for (i, &v) in path.iter().enumerate() {
-            used[v as usize] = true;
-            used[flip(v) as usize] = true; // suppress reverse-complement unitig
-            vertex_contig[v as usize] = Some((idx, true));
-            vertex_contig[flip(v) as usize] = Some((idx, false));
-            let _ = i;
+        for &x in &visited {
+            info[x as usize] = BubInfo::default();
         }
-        contigs.push(Contig {
-            name: String::new(),
-            seq,
-            reads: members,
-            circular,
-            coverage: 0.0,
-            multiplicity: 1,
-            is_repeat: false,
-            path,
-        });
-    };
-
-    // Pass 1: start at path starts (non-internal vertices with out-edges).
-    for v in 0..nv as Vid {
-        if used[v as usize] {
-            continue;
-        }
-        if out_degree(g, v) >= 1 && !is_internal(v) {
-            build_from(v, &mut used, &mut vertex_contig, &mut contigs);
-        }
+        ok
     }
-    // Pass 2: leftover cycles (every vertex internal) — walk from any unused.
-    for v in 0..nv as Vid {
-        if used[v as usize] {
-            continue;
+
+    /// Full simplification schedule.
+    pub fn simplify(&mut self, p: &Params) {
+        self.snapshot("s0_initial");
+        self.transitive_reduction(p.gap_fuzz);
+        self.snapshot("s1_transred");
+        let max_ext = 4;
+        let bub = 50_000;
+        if p.rna {
+            return;
         }
-        if out_degree(g, v) >= 1 {
-            build_from(v, &mut used, &mut vertex_contig, &mut contigs);
+        self.cut_tips(max_ext);
+        self.snapshot("s2_tips");
+        // Remove repeat-induced arcs first: a false overlap is confined to the
+        // repeat, so it is much shorter than the true successor's overlap,
+        // which runs on into unique sequence. Popping bubbles before this
+        // step lets a sweep through the repeat tangle discard the true path.
+        for r in [0.5f32, 0.6, 0.7] {
+            if self.del_short(r) > 0 {
+                self.cut_tips(max_ext);
+            }
+            self.snapshot(&format!("s3_short{}", (r * 10.0) as u32));
         }
+        self.cut_internal(1);
+        self.snapshot("s4_internal");
+        if !p.keep_haplotypes {
+            self.pop_bubbles(bub);
+        }
+        self.snapshot("s5_bubbles");
+        self.cut_tips(max_ext);
+        self.snapshot("s6_final");
     }
-    // Pass 3: isolated reads (no surviving edges) that are not contained.
-    for r in 0..reads.len() as u32 {
-        let v = vid(r, true);
-        if used[v as usize] {
-            continue;
+
+    /// Arc `v -> w` if present.
+    fn arc(&self, v: Vid, w: Vid) -> Option<Arc> {
+        self.out(v).find(|a| a.w == w).copied()
+    }
+
+    /// Contract unitigs and lay out their sequences.
+    pub fn unitigs(&self, reads: &[Record], p: &Params) -> Assembly {
+        let nv = self.n_vtx();
+        let mut used = vec![false; nv];
+        let mut paths: Vec<(Vec<Vid>, bool)> = Vec::new();
+
+        let is_internal = |v: Vid| -> bool {
+            if self.in_n(v) != 1 {
+                return false;
+            }
+            let pred = flip(self.out(flip(v)).next().unwrap().w);
+            self.out_n(pred) == 1
+        };
+
+        // Pass 1: linear unitigs from their start vertices.
+        for v in 0..nv as Vid {
+            if used[v as usize] || self.read_del[read_of(v) as usize] {
+                continue;
+            }
+            if self.out_n(v) == 0 && self.in_n(v) == 0 {
+                continue;
+            }
+            if is_internal(v) {
+                continue;
+            }
+            let mut path = vec![v];
+            let mut cur = v;
+            while self.out_n(cur) == 1 {
+                let w = self.out(cur).next().unwrap().w;
+                if self.in_n(w) != 1 || used[w as usize] || w == v || path.len() > nv {
+                    break;
+                }
+                path.push(w);
+                cur = w;
+            }
+            for &x in &path {
+                used[x as usize] = true;
+                used[flip(x) as usize] = true;
+            }
+            paths.push((path, false));
         }
-        if contained[r as usize] {
-            continue;
+        // Pass 2: pure cycles.
+        for v in 0..nv as Vid {
+            if used[v as usize] || self.read_del[read_of(v) as usize] || self.out_n(v) != 1 {
+                continue;
+            }
+            let mut path = vec![v];
+            let mut cur = v;
+            let mut circular = false;
+            loop {
+                if self.out_n(cur) != 1 {
+                    break;
+                }
+                let w = self.out(cur).next().unwrap().w;
+                if w == v {
+                    circular = true;
+                    break;
+                }
+                if used[w as usize] || self.in_n(w) != 1 || path.len() > nv {
+                    break;
+                }
+                path.push(w);
+                cur = w;
+            }
+            for &x in &path {
+                used[x as usize] = true;
+                used[flip(x) as usize] = true;
+            }
+            paths.push((path, circular));
         }
-        if out_degree(g, v) == 0 && in_degree(g, v) == 0 {
-            let idx = contigs.len();
-            used[v as usize] = true;
-            used[flip(v) as usize] = true;
-            vertex_contig[v as usize] = Some((idx, true));
+
+        // Lay out sequences.
+        let min_len = if p.rna {
+            100
+        } else {
+            p.min_overlap.max(500)
+        };
+        let mut contigs: Vec<Contig> = Vec::new();
+        for (path, circular) in paths {
+            if path.len() < 2 && !p.rna {
+                continue; // a lone read is not a unitig
+            }
+            let seq = self.layout(reads, &path, circular);
+            if seq.len() < min_len && !circular {
+                continue;
+            }
             contigs.push(Contig {
                 name: String::new(),
-                seq: reads[r as usize].seq.clone(),
-                reads: vec![r],
-                circular: false,
+                seq,
+                reads: path.iter().map(|&v| read_of(v)).collect(),
+                circular,
                 coverage: 0.0,
                 multiplicity: 1,
                 is_repeat: false,
-                path: vec![v],
+                path,
             });
         }
-    }
-
-    // Name contigs and drop tiny fragments below the minimum overlap length
-    // (unless RNA mode, where short transcripts are legitimate).
-    let min_len = if p.rna {
-        100
-    } else {
-        (p.min_overlap as usize).max(500)
-    };
-    let mut kept: Vec<Contig> = Vec::new();
-    let mut remap: Vec<Option<usize>> = vec![None; contigs.len()];
-    for (old_idx, mut c) in contigs.into_iter().enumerate() {
-        if c.seq.len() < min_len && !c.circular {
-            continue;
+        // Longest first, then name.
+        contigs.sort_by(|a, b| b.seq.len().cmp(&a.seq.len()));
+        for (i, c) in contigs.iter_mut().enumerate() {
+            c.name = format!("contig_{}", i + 1);
         }
-        let new_idx = kept.len();
-        c.name = format!("contig_{}", new_idx + 1);
-        remap[old_idx] = Some(new_idx);
-        kept.push(c);
+        let links = self.links(&contigs);
+        Assembly { contigs, links }
     }
 
-    // Build links between surviving contigs from inter-unitig edges.
-    let mut links: Vec<Link> = Vec::new();
-    for v in 0..nv as Vid {
-        if let Some((from_c, from_fwd)) = vertex_contig[v as usize] {
-            // Only consider the contig's terminal vertex as a link source.
-            for e in &g[v as usize] {
-                if let Some((to_c, to_fwd)) = vertex_contig[e.to as usize] {
-                    if from_c == to_c {
-                        continue;
-                    }
-                    if let (Some(fc), Some(tc)) = (remap[from_c], remap[to_c]) {
+    /// Concatenate read prefixes along a path (exact anchor offsets).
+    pub fn layout(&self, reads: &[Record], path: &[Vid], circular: bool) -> Vec<u8> {
+        let mut seq: Vec<u8> = Vec::new();
+        let n = path.len();
+        for i in 0..n {
+            let s = oriented_seq(reads, path[i]);
+            let next = if i + 1 < n {
+                Some(path[i + 1])
+            } else if circular {
+                Some(path[0])
+            } else {
+                None
+            };
+            match next.and_then(|w| self.arc(path[i], w)) {
+                Some(a) => seq.extend_from_slice(&s[..(a.len as usize).min(s.len())]),
+                None => seq.extend_from_slice(&s),
+            }
+        }
+        seq
+    }
+
+    /// Links between unitig ends (for GFA).
+    fn links(&self, contigs: &[Contig]) -> Vec<Link> {
+        use std::collections::HashMap;
+        // vertex -> (contig, as_start_of_forward)
+        let mut start_of: HashMap<Vid, (usize, bool)> = HashMap::new();
+        for (ci, c) in contigs.iter().enumerate() {
+            if c.circular || c.path.is_empty() {
+                continue;
+            }
+            start_of.insert(c.path[0], (ci, true));
+            start_of.insert(flip(*c.path.last().unwrap()), (ci, false));
+        }
+        let mut links = Vec::new();
+        for (ci, c) in contigs.iter().enumerate() {
+            if c.circular || c.path.is_empty() {
+                continue;
+            }
+            for (end_v, from_fwd) in [(*c.path.last().unwrap(), true), (flip(c.path[0]), false)] {
+                for a in self.out(end_v) {
+                    if let Some(&(cj, to_fwd)) = start_of.get(&a.w) {
                         links.push(Link {
-                            from: fc,
+                            from: ci,
                             from_fwd,
-                            to: tc,
+                            to: cj,
                             to_fwd,
-                            overlap: e.ov_len,
+                            overlap: a.ol,
                         });
                     }
                 }
             }
         }
-    }
-    // Deduplicate links.
-    links.sort_by_key(|l| (l.from, l.from_fwd, l.to, l.to_fwd));
-    links.dedup_by(|a, b| {
-        a.from == b.from && a.from_fwd == b.from_fwd && a.to == b.to && a.to_fwd == b.to_fwd
-    });
-
-    Assembly {
-        contigs: kept,
-        links,
+        links.sort_by_key(|l| (l.from, l.from_fwd, l.to, l.to_fwd));
+        links.dedup_by(|a, b| {
+            a.from == b.from && a.from_fwd == b.from_fwd && a.to == b.to && a.to_fwd == b.to_fwd
+        });
+        links
     }
 }
 
 /// The read sequence in a vertex's orientation.
-fn oriented_seq(reads: &[Record], v: Vid) -> Vec<u8> {
+pub(crate) fn oriented_seq(reads: &[Record], v: Vid) -> Vec<u8> {
     let r = &reads[read_of(v) as usize].seq;
     if is_fwd(v) {
         r.clone()
     } else {
         revcomp(r)
     }
+}
+
+/// Build, simplify, and lay out the assembly graph.
+pub fn assemble_graph(reads: &[Record], overlaps: &[Overlap], p: &Params) -> Assembly {
+    let mut g = StringGraph::from_overlaps(reads, overlaps);
+    g.simplify(p);
+    g.unitigs(reads, p)
 }
 
 impl Assembly {
@@ -606,6 +888,12 @@ impl Assembly {
                 "L\t{}\t{}\t{}\t{}\t{}M\n",
                 self.contigs[l.from].name, fo, self.contigs[l.to].name, to, l.overlap
             ));
+        }
+        // A circular contig links to itself.
+        for c in &self.contigs {
+            if c.circular {
+                s.push_str(&format!("L\t{}\t+\t{}\t+\t0M\n", c.name, c.name));
+            }
         }
         s
     }
